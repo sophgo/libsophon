@@ -292,6 +292,17 @@ void Bmruntime::init()
   m_net_ctx_v.reserve(1024);
   m_net_cascade_v.reserve(1024);
   using_map = true;
+
+  // read cascade filter dev id from env
+  {
+    const char* env_str = getenv("BMRT_CASCADE_FILTER_DEV_ID");
+    if (env_str != nullptr) {
+      int val = atoi(env_str);
+      if (val >= 0) {
+        m_cascade_filter_dev_id = val;
+      }
+    }
+  }
   if (backend_->name_verify("BM1688")) {
     uint32_t core_num = 1;
     bm_get_tpu_core_num(m_handles[0], &core_num);
@@ -437,7 +448,7 @@ void Bmruntime::free_device_memory() {
 
 void Bmruntime::free_net_memory(const net_ctx_t *net_ctx) {
   auto dev_id = net_ctx->device_id;
-  auto mem = MemoryManager::Instance(dev_id)->computeMemory();
+  auto mem = MemoryManager::Instance(m_handles[dev_id])->computeMemory();
   if (m_flags & BM_RUNTIME_SHARE_DYNMEM) {
     // if share mem, only free the first stage neuron mem
     mem->Destroy(net_ctx->net_name + "_" + std::to_string((uint64_t)this),
@@ -468,7 +479,7 @@ void Bmruntime::free_network_contexts_and_cascades() {
 void Bmruntime::free_coeff_mem() {
   for (auto &ctx : m_net_ctx_v) {
     auto devid = ctx->device_id;
-    auto &coeff_mem = MemoryManager::Instance(devid)->coeffMemory();
+    auto &coeff_mem = MemoryManager::Instance(m_handles[devid])->coeffMemory();
     for (auto i = 0; i < ctx->stage_v.size(); ++i) {
       coeff_mem->Destroy(ctx->net_name + "_" + std::to_string((uint64_t)this));
     }
@@ -957,7 +968,17 @@ Bmruntime::fill_tpu_net_info(net_ctx_t *net_ctx, net_stage_t *stage,
         stage->core_commands[core_idx].bdc_mem.addr;
     core_command[core_idx].gdma_cmd_addr =
         stage->core_commands[core_idx].gdma_mem.addr;
-    core_command[core_idx].cdma_cmd_addr = 0;
+    memset(core_command[core_idx].cdma_cmd_addrs, 0,
+           sizeof(core_command[core_idx].cdma_cmd_addrs));
+    memset(core_command[core_idx].cdma_cmd_nums, 0,
+           sizeof(core_command[core_idx].cdma_cmd_nums));
+    for (size_t i = 0; i < stage->core_commands[core_idx].cdma_mem.size() &&
+                      i < 2; i++) {
+      core_command[core_idx].cdma_cmd_addrs[i] =
+          stage->core_commands[core_idx].cdma_mem[i].addr;
+      core_command[core_idx].cdma_cmd_nums[i] =
+          stage->core_commands[core_idx].cdma_mem[i].dword_len;
+    }
     core_command[core_idx].hau_cmd_addr =
         stage->core_commands[core_idx].hau_mem.addr;
     core_command[core_idx].sdma_cmd_addr =
@@ -1283,7 +1304,7 @@ void Bmruntime::malloc_net_memory(const net_ctx_t *net_ctx, net_stage_t *stage,
 
   BMRT_ASSERT_INFO(stage->neuron_size.size() == 1,
                    "Error: only support one neuron memory for now");
-  auto mem = MemoryManager::Instance(dev_id)->computeMemory();
+  auto mem = MemoryManager::Instance(m_handles[dev_id])->computeMemory();
   bool mem_reused = !backend_->instruct_converted();
   std::string name = net_ctx->net_name + "_" + std::to_string((uint64_t)this);
   auto compute_context =
@@ -1320,7 +1341,7 @@ void Bmruntime::update_net_context(const net_ctx_t *net_ctx, net_stage_t *stage,
   bool mem_reused = !backend_->instruct_converted();
   auto dev_id = net_ctx->device_id;
   std::string net_name = net_ctx->net_name + "_" + std::to_string((uint64_t)this);
-  const auto context = MemoryManager::Instance(dev_id)->computeMemory();
+  const auto context = MemoryManager::Instance(m_handles[dev_id])->computeMemory();
   auto memory =
       context->Get(net_name, stage->neuron_size[0], core_mask, mem_reused);
   if (stage->neuron_mem[0].u.device.device_addr != memory->Addr()) {
@@ -1654,6 +1675,16 @@ Bmruntime::cascade_prepare_input(const std::string &name,
   if (!from) {
     from = get_tensor(dst, name);
     if (!from) {
+      // No net loaded in this process produces this hidden tensor: it is
+      // produced on another device which is filtered out of this process, and
+      // the data is transfered into the tensor memory of this device by cdma,
+      // so use the local buffer directly.
+      if (m_cascade_filter_dev_id >= 0) {
+        auto local = get_tensor(src, name, devid);
+        if (local) {
+          return &local->tensor;
+        }
+      }
       return nullptr;
     }
   }

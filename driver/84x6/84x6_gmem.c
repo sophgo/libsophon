@@ -41,66 +41,15 @@ int bm84x6_parse_reserved_mem_info(struct bm_device_info *bmdi)
     else
         a53_os_reserved_size = 0x40000000;
 
-#if 0
-    // if (cinfo->heap2_size > 0x2000000 && cinfo->heap2_size < ddr2_size)
-    //  heap2_size = cinfo->heap2_size;
-    // else
-    //  heap2_size = 0xF5500000;
-    if (cinfo->chip_id == 0x1684)
-        heap2_size = ddr2_size - 0xAB00000;
-    else if (cinfo->chip_id == 0x1686)
-        heap2_size = ddr2_size - 0x6700000;
-
-    resmem_info->npureserved_addr[0] =
-        GLOBAL_MEM_START_ADDR + EFECTIVE_GMEM_START;
-    resmem_info->npureserved_size[0] = ddr0_size - EFECTIVE_GMEM_START;
-
-    if (gmem_mode == GMEM_NORMAL) {
-        resmem_info->vpp_addr = 0x300000000 + a53_os_reserved_size;
-        resmem_info->vpp_size = VPP_RESERVED_SIZE;
-
-        resmem_info->npureserved_addr[1] =
-            resmem_info->vpp_addr + resmem_info->vpp_size;
-        resmem_info->npureserved_size[1] =
-            ddr1_size - a53_os_reserved_size - resmem_info->vpp_size;
-
-        resmem_info->vpu_vmem_addr = 0x400000000;
-        resmem_info->vpu_vmem_size = ddr2_size - heap2_size;
-
-        resmem_info->npureserved_addr[2] =
-            resmem_info->vpu_vmem_addr + resmem_info->vpu_vmem_size;
-        resmem_info->npureserved_size[2] = heap2_size;
-    } else if (gmem_mode == GMEM_TPU_ONLY) {
-        resmem_info->npureserved_addr[1] = 0x300000000;
-        resmem_info->npureserved_addr[2] = 0x400000000;
-        if (bmdi->boot_info.ddr_ecc_enable) {
-            resmem_info->npureserved_size[1] =
-                bmdi->boot_info.ddr_1_size / 8 * 7;
-            resmem_info->npureserved_size[2] =
-                bmdi->boot_info.ddr_2_size / 8 * 7;
-        } else {
-            resmem_info->npureserved_size[1] = bmdi->boot_info.ddr_1_size;
-            resmem_info->npureserved_size[2] = bmdi->boot_info.ddr_2_size;
-        }
-        resmem_info->vpu_vmem_addr = 0;
-        resmem_info->vpu_vmem_size = 0;
-        resmem_info->vpp_addr = 0;
-        resmem_info->vpp_size = 0;
-    }
-#else
-    resmem_info->npureserved_addr[0] = 0x1080000000;
-    resmem_info->npureserved_size[0] = 0x200000000;
-    /**
-	 * The reason for changing 0x200000000 to 0x200400000 is to avoid the hw exception of VPU.
-	 *  If you need to modify it, please contact VPU owner
-	 */
-    resmem_info->npureserved_addr[1] = 0x200400000;
-    resmem_info->npureserved_size[1] = 0xFFC00000;
+    resmem_info->npureserved_addr[0] = 0x1090000000ULL;
+    resmem_info->npureserved_size[0] = 0x5f0000000ULL;
+    resmem_info->npureserved_addr[1] = 0x1700000000ULL;
+    resmem_info->npureserved_size[1] = 0xffe00000ULL;
     resmem_info->vpu_vmem_addr = 0;
     resmem_info->vpu_vmem_size = 0;
     resmem_info->vpp_addr = 0;
     resmem_info->vpp_size = 0;
-#endif
+
     pr_info("bm-sophon%d pcie mode: armfw_addr = 0x%llx, armfw_size=0x%llx",
             bmdi->dev_index, resmem_info->armfw_addr, resmem_info->armfw_size);
     pr_info

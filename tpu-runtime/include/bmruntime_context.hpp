@@ -54,7 +54,16 @@ public:
       BMRT_LOG(DEBUG, "Resize from 0x%lx to 0x%lx", m_mem.size, size);
       bm_free_device_u64(m_handle, m_mem);
     }
-    BMRT_ASSERT(bm_malloc_device_byte_u64(m_handle, &m_mem, size) == BM_SUCCESS);
+    if (size > 0) {
+      BMRT_ASSERT(bm_malloc_device_byte_u64(m_handle, &m_mem, size) == BM_SUCCESS);
+    } else {
+      // Keep the same contract as the constructors above and CleanUp(): a
+      // zero size means "no device memory".  Never issue a zero-size device
+      // allocation - bmlib's pool would record an (addr, 0) entry without
+      // consuming any space, corrupting the device memory ledger.
+      BMRT_LOG(DEBUG, "Resize to zero, skipping device allocation");
+      m_mem = bm_mem_from_device_u64(0, 0);
+    }
   }
   bool Reuse() const { return m_reuse; }
 
@@ -120,12 +129,20 @@ private:
 
 class MemoryManager {
 public:
-  MemoryManager(int dev_id) {
+  MemoryManager(int dev_id) : m_owns_handle(true) {
     bm_dev_request(&m_handle, dev_id);
     m_compute_mem = std::make_shared<ComputeMemory>(m_handle);
     m_coeff_mem = std::make_shared<CoeffMemory>(m_handle);
   }
-  ~MemoryManager() { bm_dev_free(m_handle); }
+  MemoryManager(bm_handle_t handle) : m_handle(handle), m_owns_handle(false) {
+    m_compute_mem = std::make_shared<ComputeMemory>(m_handle);
+    m_coeff_mem = std::make_shared<CoeffMemory>(m_handle);
+  }
+  ~MemoryManager() {
+    if (m_owns_handle) {
+      bm_dev_free(m_handle);
+    }
+  }
 
   static std::shared_ptr<MemoryManager> Instance(int dev_id) {
     static InstanceArray instances{};
@@ -136,12 +153,23 @@ public:
     return instances[dev_id];
   }
 
+  static std::shared_ptr<MemoryManager> Instance(bm_handle_t handle) {
+    static InstanceArray instances{};
+    static std::array<std::once_flag, MAX_DEVICES> flags{};
+    int dev_id = bm_get_devid(handle);
+    std::call_once(flags[dev_id], [&]() {
+      instances[dev_id] = std::make_shared<MemoryManager>(handle);
+    });
+    return instances[dev_id];
+  }
+
   std::shared_ptr<ComputeMemory> computeMemory() { return m_compute_mem; }
 
   const std::shared_ptr<CoeffMemory> coeffMemory() { return m_coeff_mem; }
 
 private:
   bm_handle_t m_handle;
+  bool m_owns_handle{true};
   // compute memory or neuron memory
   std::shared_ptr<ComputeMemory> m_compute_mem;
 

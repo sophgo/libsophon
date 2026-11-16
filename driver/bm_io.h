@@ -6,7 +6,13 @@ typedef enum {
 	SETUP_BAR_DEV_LAYOUT = 1
 } BAR_LAYOUT_TYPE;
 
-#define TPU_84X6_SHMEM_BASE_ADDR 0x24000000
+/* The scalar firmware (master/bmcpu commit 77f2c9f "change share memory
+ * for c906B IPC mode", app/cv84x6_drv/include/cv84x6_drv.h SHM_BASE_ADDR)
+ * reads api packages from DDR at 0x1081000000 - just above the C906B
+ * firmware (0x1080000000-0x1081000000) and after the 4x256M scalar parks.
+ * The BAR1 window (84x6_pcie.c part 20) must target the same DDR address;
+ * 0x24000000 is only the TPU LMEM alias in the C906's local view. */
+#define TPU_84X6_SHMEM_BASE_ADDR 0x1081000000
 
 
 #define REG_WRITE8(base, off, val)	iowrite8((val), (u8 *)(base + off))
@@ -103,7 +109,7 @@ struct bm_io_bar_vaddr {
 struct bm_card_reg {
 	u32 mcu_info_base_addr;
 	u32 dev_info_base_addr;
-	u32 shmem_base_addr;
+	u64 shmem_base_addr;
 	u32 ddr_base_addr;
 	u32 top_base_addr;
 	u32 gp_base_addr;

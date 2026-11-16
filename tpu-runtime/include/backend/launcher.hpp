@@ -56,7 +56,9 @@ struct tpu_single_core_cmd_t {
   /// global addr of gdma command
   uint64_t gdma_cmd_addr;
   /// global addr of cdma command
-  uint64_t cdma_cmd_addr;
+  uint64_t cdma_cmd_addrs[2];  // MAX_CDMA_NUM=2, see TPU1686/bm1684x2/spec/include/config.h:26 (CONFIG_MAX_CDMA_NUM=2 via CMake)
+  /// instruction count per cdma port (word count)
+  uint32_t cdma_cmd_nums[2];
   /// global addr of hau command
   uint64_t hau_cmd_addr;
   //// global addr of sdma command

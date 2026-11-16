@@ -34,8 +34,11 @@ struct bm_device_info;
  * per-card grouping (struct bm_card: card_index == slot_id, and socket_id ==
  * dev_index - dev_start_index); see c2c_slot_socket_to_devid() in 84x6_topology.c.
  */
-/* Device SRAM address where the assembled N x N matrix is written back (tentative). */
-#define ALL_CHIP_C2C_PORT_INFO_ADDR	0x1004000000U
+/* Device SRAM address where the assembled N x N matrix is written back.
+ * Lives at +4KB inside the shared 16KB BAR1 window that starts at the TSH IPC
+ * shmem base (0x1081C00000): shmem owns the first 4KB, the matrix the rest.
+ * 12KB holds 512 cells, so the matrix supports 22 chips (8 used today). */
+#define ALL_CHIP_C2C_PORT_INFO_ADDR	0x1081C01000ULL
 
 #define PCIE_DATA_LINK_PCIE		0
 #define PCIE_DATA_LINK_C2C		1

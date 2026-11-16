@@ -62,6 +62,18 @@ add_custom_command(OUTPUT ${DEB_SCRIPT_TARGET}
 add_custom_target(libsophon_deb_script ALL DEPENDS ${DEB_SCRIPT_TARGET})
 
 add_library(${TARGET_NAME} SHARED ${SRCS})
+if(NOT GIT_VER_STRING)
+    execute_process(
+        COMMAND git rev-parse --short=8 HEAD
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        OUTPUT_VARIABLE GIT_VER_STRING
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+endif()
+if(NOT GIT_VER_STRING)
+    set(GIT_VER_STRING "unknown")
+endif()
+target_compile_definitions(${TARGET_NAME} PRIVATE "BMLIB_GIT_VERSION=\"${GIT_VER_STRING}\"")
 add_definitions(-DUSING_INT_CDMA=1)
 if("${PLATFORM}" STREQUAL "soc")
     add_definitions(-DSOC_MODE=1)
@@ -71,6 +83,11 @@ target_include_directories(${TARGET_NAME} PUBLIC
 string(REGEX MATCH "[0-9]+" sover "${CMAKE_PROJECT_VERSION}")
 
 set_target_properties(${TARGET_NAME} PROPERTIES SOVERSION ${sover})
+
+# security hardening flags required by company security build check
+target_compile_options(${TARGET_NAME} PRIVATE -fstack-protector-strong)
+set_target_properties(${TARGET_NAME} PROPERTIES
+    LINK_FLAGS "-Wl,-z,relro,-z,now -Wl,-z,noexecstack -s")
 
 if("${PLATFORM}" STREQUAL "cmodel")
     message(STATUS "USING_CMODEL")
@@ -102,10 +119,7 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/
         FILES_MATCHING
             PATTERN "*.hpp"
             PATTERN "*.h")
-install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../libsophav/3rdparty/tpu_kernel_module/libbm1688_kernel_module.so
-        DESTINATION lib/tpu_module/
-        PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
-        COMPONENT libsophon)
+# libbm1688_kernel_module.so is installed by libsophav/bmcv — bmlib must not ship a competing copy.
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../driver/libfirmware_core.so
         DESTINATION lib/tpu_module/
         PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE

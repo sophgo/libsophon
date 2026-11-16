@@ -1326,6 +1326,46 @@ int bm_get_devid(bm_handle_t handle)
 	return handle->dev_id;
 }
 
+bm_status_t bm_set_core_affinity(bm_handle_t handle, int core_start, int core_num)
+{
+#ifdef USING_CMODEL
+	UNUSED(handle);
+	UNUSED(core_start);
+	UNUSED(core_num);
+	return BM_SUCCESS;
+#else
+	int ret;
+	struct {
+		int core_start;
+		int core_num;
+	} aff;
+
+	if (handle == nullptr) {
+		bmlib_log(BMLIB_RUNTIME_LOG_TAG, BMLIB_LOG_ERROR,
+			"handle is nullptr %s: %s: %d\n",
+			__FILE__, __func__, __LINE__);
+		return BM_ERR_DEVNOTREADY;
+	}
+
+	if (handle->misc_info.chipid != BM_CHIP_ID_84X6) {
+		bmlib_log(BMLIB_RUNTIME_LOG_TAG, BMLIB_LOG_ERROR,
+			"bm_set_core_affinity only supports 84x6\n");
+		return BM_NOT_SUPPORTED;
+	}
+
+	aff.core_start = core_start;
+	aff.core_num = core_num;
+	ret = platform_ioctl(handle, BMDEV_SET_CORE_AFFINITY, &aff);
+	if (ret == 0) {
+		return BM_SUCCESS;
+	} else {
+		bmlib_log(BMLIB_RUNTIME_LOG_TAG, BMLIB_LOG_ERROR,
+				"bmdev set core affinity failed, ioctl ret = %d %d\n", ret, __LINE__);
+		return BM_ERR_FAILURE;
+	}
+#endif
+}
+
 bm_status_t bm_get_tpu_scalar_num(bm_handle_t handle, unsigned int *core_num)
 {
 #ifdef USING_CMODEL

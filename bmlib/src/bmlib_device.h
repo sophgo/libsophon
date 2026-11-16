@@ -17,7 +17,7 @@ extern "C"
 #endif
 
 #define DEVICE_SYNC_MARKER 0xFFFF
-#define MAX_DEVICE_NUM 0x2
+#define MAX_DEVICE_NUM   32
 
 struct thread_api_info {
 	pthread_t thd_id;

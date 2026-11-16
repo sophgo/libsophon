@@ -316,7 +316,8 @@ static int bmdrv_gmem_alloc(struct bm_device_info *bmdi,
 		ret = ion_alloc(bmdi, alloc_data);
 		alloc_data->heap_id_mask = heap_id_mask;
 		if (ret >= 0) {
-			PR_TRACE("%s 0x%llx, size 0x%llx\n", __func__,
+			PR_TRACE("bm-sophon%d %s 0x%llx, size 0x%llx\n",
+				bmdi->dev_index, __func__,
 				alloc_data->paddr,
 				alloc_data->len);
 			return 0;
@@ -427,7 +428,7 @@ int bmdrv_gmem_ioctl_free_mem(struct bm_device_info *bmdi, struct file *file,
 	h_info->gmem_used -= BGM_4K_ALIGN(device_mem.size);
 	mutex_unlock(&bmdi->gmem_info.gmem_mutex);
 
-	PR_TRACE("%s 0x%lx, size 0x%x\n", __func__, device_mem.u.device.device_addr, device_mem.size);
+	PR_TRACE("bm-sophon%d %s 0x%lx, size 0x%x\n", bmdi->dev_index, __func__, device_mem.u.device.device_addr, device_mem.size);
 	return ret;
 }
 
@@ -452,7 +453,7 @@ int bmdrv_gmem_ioctl_free_mem_u64(struct bm_device_info *bmdi, struct file *file
 	h_info->gmem_used -= BGM_4K_ALIGN(device_mem.size);
 	mutex_unlock(&bmdi->gmem_info.gmem_mutex);
 
-	PR_TRACE("%s 0x%lx, size 0x%llx\n", __func__, device_mem.u.device.device_addr, device_mem.size);
+	PR_TRACE("bm-sophon%d %s 0x%lx, size 0x%llx\n", bmdi->dev_index, __func__, device_mem.u.device.device_addr, device_mem.size);
 	return ret;
 }
 

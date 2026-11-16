@@ -2074,6 +2074,22 @@ DECL_EXPORT bm_status_t bm_mem_mmap_device_mem_no_cache_u64(bm_handle_t handle, 
  */
 DECL_EXPORT bm_status_t bm_mem_vir_to_phy(bm_handle_t handle, unsigned long long vmem,
         unsigned long long *device_mem);
+
+/**
+ * @name    bm_mem_vmem_to_device_mem_u64
+ * @brief   To get device memory descriptor through the mapped virtual address.
+ *          (only valid in SoC mode; Not supported in PCIE mode).
+ * @ingroup bmlib_runtime
+ *
+ * @param [in]  handle  The device handle
+ * @param [in]  vmem    The virtual address of the mapped device memory
+ * @param [out] dmem    The device memory descriptor
+ *
+ * @retval  BM_SUCCESS  Succeeds.
+ *          Other code  Fails.
+ */
+DECL_EXPORT bm_status_t bm_mem_vmem_to_device_mem_u64(bm_handle_t handle,
+        unsigned long long *vmem, bm_device_mem_u64_t *dmem);
 /**
  * @name    bm_mem_invalidate_device_mem
  * @brief   To invalidate a piece of mapped device memory to maintain
@@ -2964,6 +2980,24 @@ DECL_EXPORT bm_status_t bmdev_get_idle_coreid(bm_handle_t handle, int *core_id);
  *          Other code  Fails.
  */
 DECL_EXPORT bm_status_t bm_get_tpu_scalar_num(bm_handle_t handle, unsigned int *core_num);
+
+/**
+ * @name    bm_set_core_affinity
+ * @brief   Pin the handle's TPU scalar tasks (kernel launches) to a contiguous
+ *          range of cores [core_start, core_start+core_num). 84x6 only.
+ *          A task that needs more cores than the range (e.g. a load-library
+ *          broadcast) falls back to all cores. core_num=0 clears the affinity
+ *          and restores automatic load balancing.
+ * @ingroup bmlib_runtime
+ *
+ * @param [in] handle      The device handle
+ * @param [in] core_start  First core index of the range
+ * @param [in] core_num    Number of cores in the range, 0 to clear
+ * @retval  BM_SUCCESS        Succeeds.
+ *          BM_NOT_SUPPORTED  Device is not 84x6.
+ *          Other code        Fails.
+ */
+DECL_EXPORT bm_status_t bm_set_core_affinity(bm_handle_t handle, int core_start, int core_num);
 
 /**
  * @name    bm_get_tpu_scalar_num

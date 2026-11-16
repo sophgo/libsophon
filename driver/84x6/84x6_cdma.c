@@ -295,7 +295,6 @@ u32 bm84x6_cdma_transfer(struct bm_device_info *bmdi, struct file *file,
 
     if (lock_cdma)
         mutex_unlock(&memcpy_info->cdma_mutex);
-    // printk("cdma transfer exit\n");
     return 0;
 }
 

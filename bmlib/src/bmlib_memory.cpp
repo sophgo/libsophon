@@ -1747,6 +1747,126 @@ bm_status_t bm_get_gmem_heap_stat_byte_by_id(bm_handle_t handle, bm_heap_stat_by
 #endif
 	return BM_SUCCESS;
 }
+#ifdef __linux__
+static struct rb_root g_mmap_root = RB_ROOT;
+static pthread_mutex_t g_mmap_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static bm_status_t mmap_record_add_locked(struct bm_mmap_record *record)
+{
+	struct rb_node **p;
+	struct rb_node *parent;
+	struct bm_mmap_record *entry;
+	long long result;
+
+again:
+	p = &(g_mmap_root.rb_node);
+	parent = NULL;
+	while (*p) {
+		entry = container_of(*p, struct bm_mmap_record, node);
+		result = (long long)record->vmem_base - (long long)entry->vmem_base;
+		parent = *p;
+		if (result < 0)
+			p = &((*p)->rb_left);
+		else if (result > 0)
+			p = &((*p)->rb_right);
+		else {
+			/* a stale record with the same vmem_base exists (the previous
+			   mapping was unmapped without going through the untrack path).
+			   remove and free the old entry, then re-search from the root to
+			   find the correct insertion point for the new record. */
+			rb_erase(&entry->node, &g_mmap_root);
+			free(entry);
+			goto again;
+		}
+	}
+
+	rb_link_node(&record->node, parent, p);
+	rb_insert_color(&record->node, &g_mmap_root);
+	return BM_SUCCESS;
+}
+
+
+static void mmap_record_remove_locked(u64 vmem_base)
+{
+	struct rb_node *node = g_mmap_root.rb_node;
+	long long result;
+
+	while (node) {
+		struct bm_mmap_record *data = container_of(node, struct bm_mmap_record, node);
+
+		result = (long long)vmem_base - (long long)data->vmem_base;
+		if (result < 0)
+			node = node->rb_left;
+		else if (result > 0)
+			node = node->rb_right;
+		else {
+			rb_erase(&data->node, &g_mmap_root);
+			free(data);
+			return;
+		}
+	}
+}
+
+static struct bm_mmap_record *mmap_record_search_locked(u64 vmem)
+{
+	struct rb_node *node = g_mmap_root.rb_node;
+
+	while (node) {
+		struct bm_mmap_record *data = container_of(node, struct bm_mmap_record, node);
+
+		if (vmem < data->vmem_base)
+			node = node->rb_left;
+		else if (vmem >= data->vmem_base + data->vmem_size)
+			node = node->rb_right;
+		else
+			return data;
+	}
+	return NULL;
+}
+
+static bm_status_t mmap_record_track(u64 vmem_base, u64 vmem_size,
+		bm_device_mem_u64_t *dmem)
+{
+	struct bm_mmap_record *record =
+		(struct bm_mmap_record *)malloc(sizeof(struct bm_mmap_record));
+	bm_status_t ret;
+
+	if (!record)
+		return BM_ERR_NOMEM;
+
+	record->vmem_base = vmem_base;
+	record->vmem_size = vmem_size;
+	record->orig_dmem = *dmem;
+
+	pthread_mutex_lock(&g_mmap_mutex);
+	ret = mmap_record_add_locked(record);
+	pthread_mutex_unlock(&g_mmap_mutex);
+	if (ret != BM_SUCCESS)
+		free(record);
+	return ret;
+}
+
+static bm_status_t mmap_record_track_device_mem(u64 vmem_base, u64 vmem_size,
+		bm_device_mem_t *dmem)
+{
+	bm_device_mem_u64_t dmem_u64;
+
+	memset(&dmem_u64, 0, sizeof(dmem_u64));
+	dmem_u64.u.device.device_addr = dmem->u.device.device_addr;
+	dmem_u64.u.device.reserved = dmem->u.device.reserved;
+	dmem_u64.u.device.dmabuf_fd = dmem->u.device.dmabuf_fd;
+	dmem_u64.flags = dmem->flags;
+	dmem_u64.size = dmem->size;
+	return mmap_record_track(vmem_base, vmem_size, &dmem_u64);
+}
+
+static void mmap_record_untrack(u64 vmem_base)
+{
+	pthread_mutex_lock(&g_mmap_mutex);
+	mmap_record_remove_locked(vmem_base);
+	pthread_mutex_unlock(&g_mmap_mutex);
+}
+#endif
 /*
 use this function to map device memory to user space
 we will map the page aligned size which should be aligned
@@ -1782,6 +1902,10 @@ bm_status_t bm_mem_mmap_device_mem(bm_handle_t handle, bm_device_mem_t *dmem,
 				handle->dev_fd, bm_mem_get_device_addr(*dmem));
 	if (MAP_FAILED != ret) {
 		*vmem = (u64)ret;
+		if (mmap_record_track_device_mem(*vmem, aligned_size, dmem) != BM_SUCCESS) {
+			(void)munmap(ret, aligned_size);
+			return BM_ERR_FAILURE;
+		}
 		return BM_SUCCESS;
 	} else {
 		return BM_ERR_FAILURE;
@@ -1791,6 +1915,15 @@ bm_status_t bm_mem_mmap_device_mem(bm_handle_t handle, bm_device_mem_t *dmem,
 	//handle->bm_dev->get_global_memaddr_(handle->dev_id);
 	*vmem = (u64)((u8*)handle->bm_dev->get_global_memaddr_(handle->dev_id) +
 		bm_mem_get_device_addr(*dmem) - handle->bm_dev->cmodel_get_gmem_start_addr_());
+#ifdef __linux__
+	{
+		unsigned int aligned_size =
+			(bm_mem_get_device_size(*dmem) + PAGE_SIZE - 1) & (~(PAGE_SIZE - 1));
+
+		if (mmap_record_track_device_mem(*vmem, aligned_size, dmem) != BM_SUCCESS)
+			return BM_ERR_FAILURE;
+	}
+#endif
 #endif
 	return BM_SUCCESS;
 }
@@ -1868,6 +2001,10 @@ bm_status_t bm_mem_mmap_device_mem_u64(bm_handle_t handle, bm_device_mem_u64_t *
 				handle->dev_fd, bm_mem_get_device_addr_u64(*dmem));
 	if (MAP_FAILED != ret) {
 		*vmem = (u64)ret;
+		if (mmap_record_track(*vmem, aligned_size, dmem) != BM_SUCCESS) {
+			(void)munmap(ret, aligned_size);
+			return BM_ERR_FAILURE;
+		}
 		return BM_SUCCESS;
 	} else {
 		return BM_ERR_FAILURE;
@@ -1877,6 +2014,15 @@ bm_status_t bm_mem_mmap_device_mem_u64(bm_handle_t handle, bm_device_mem_u64_t *
 	//handle->bm_dev->get_global_memaddr_(handle->dev_id);
 	*vmem = (u64)((u8*)handle->bm_dev->get_global_memaddr_(handle->dev_id) +
 		bm_mem_get_device_addr_u64(*dmem) - handle->bm_dev->cmodel_get_gmem_start_addr_());
+#ifdef __linux__
+	{
+		unsigned long long aligned_size =
+			(bm_mem_get_device_size_u64(*dmem) + PAGE_SIZE - 1) & (~(PAGE_SIZE - 1));
+
+		if (mmap_record_track(*vmem, aligned_size, dmem) != BM_SUCCESS)
+			return BM_ERR_FAILURE;
+	}
+#endif
 #endif
 	return BM_SUCCESS;
 }
@@ -1923,6 +2069,10 @@ bm_status_t bm_mem_mmap_device_mem_no_cache(bm_handle_t handle,
 
 	if (MAP_FAILED != ret) {
 		*vmem = (u64)ret;
+		if (mmap_record_track_device_mem(*vmem, aligned_size, dmem) != BM_SUCCESS) {
+			(void)munmap(ret, aligned_size);
+			return BM_ERR_FAILURE;
+		}
 		return BM_SUCCESS;
 	} else {
 		return BM_ERR_FAILURE;
@@ -1933,6 +2083,15 @@ bm_status_t bm_mem_mmap_device_mem_no_cache(bm_handle_t handle,
 	//handle->bm_dev->get_global_memaddr_(handle->dev_id);
 	*vmem = (u64)((u8*)handle->bm_dev->get_global_memaddr_(handle->dev_id) +
 		bm_mem_get_device_addr(*dmem) - handle->bm_dev->cmodel_get_gmem_start_addr_());
+#ifdef __linux__
+	{
+		unsigned int aligned_size =
+			(bm_mem_get_device_size(*dmem) + PAGE_SIZE - 1) & (~(PAGE_SIZE - 1));
+
+		if (mmap_record_track_device_mem(*vmem, aligned_size, dmem) != BM_SUCCESS)
+			return BM_ERR_FAILURE;
+	}
+#endif
 #endif
 	return BM_SUCCESS;
 }
@@ -2017,6 +2176,10 @@ bm_status_t bm_mem_mmap_device_mem_no_cache_u64(bm_handle_t handle,
 
 	if (MAP_FAILED != ret) {
 		*vmem = (u64)ret;
+		if (mmap_record_track(*vmem, aligned_size, dmem) != BM_SUCCESS) {
+			(void)munmap(ret, aligned_size);
+			return BM_ERR_FAILURE;
+		}
 		return BM_SUCCESS;
 	} else {
 		return BM_ERR_FAILURE;
@@ -2027,6 +2190,15 @@ bm_status_t bm_mem_mmap_device_mem_no_cache_u64(bm_handle_t handle,
 	//handle->bm_dev->get_global_memaddr_(handle->dev_id);
 	*vmem = (u64)((u8*)handle->bm_dev->get_global_memaddr_(handle->dev_id) +
 		bm_mem_get_device_addr_u64(*dmem) - handle->bm_dev->cmodel_get_gmem_start_addr_());
+#ifdef __linux__
+	{
+		unsigned long long aligned_size =
+			(bm_mem_get_device_size_u64(*dmem) + PAGE_SIZE - 1) & (~(PAGE_SIZE - 1));
+
+		if (mmap_record_track(*vmem, aligned_size, dmem) != BM_SUCCESS)
+			return BM_ERR_FAILURE;
+	}
+#endif
 #endif
 	return BM_SUCCESS;
 }
@@ -2166,6 +2338,64 @@ bm_status_t bm_mem_vir_to_phy(bm_handle_t handle, unsigned long long vir_addr, u
 	UNUSED(phy_addr);
 #endif
 	return BM_SUCCESS;
+}
+
+bm_status_t bm_mem_vmem_to_device_mem_u64(bm_handle_t handle, unsigned long long *vmem,
+		bm_device_mem_u64_t *dmem)
+{
+#ifdef __linux__
+	struct bm_mmap_record *record;
+	bm_device_mem_u64_t orig_dmem;
+	unsigned long long vmem_base;
+	unsigned long long offset;
+	unsigned long long device_addr;
+#endif
+
+	if (!handle || !vmem || !dmem) {
+		bmlib_log(BMLIB_MEMORY_LOG_TAG, BMLIB_LOG_ERROR,
+			"nullptr %s: %s: %d\n", __FILE__, __func__, __LINE__);
+		return BM_ERR_PARAM;
+	}
+
+#ifndef USING_CMODEL
+	if (handle->misc_info.pcie_soc_mode == 0) {
+		bmlib_log(BMLIB_MEMORY_LOG_TAG, BMLIB_LOG_ERROR,
+			"bmlib not support bm_mem_vmem_to_device_mem_u64 in pcie mode\n");
+		return BM_ERR_FAILURE;
+	}
+#endif
+
+#ifdef __linux__
+	pthread_mutex_lock(&g_mmap_mutex);
+	record = mmap_record_search_locked(*vmem);
+	if (!record) {
+		pthread_mutex_unlock(&g_mmap_mutex);
+		bmlib_log(BMLIB_MEMORY_LOG_TAG, BMLIB_LOG_ERROR,
+			"bm_mem_vmem_to_device_mem_u64 fail vmem = 0x%llx\n", *vmem);
+		return BM_ERR_PARAM;
+	}
+	vmem_base = record->vmem_base;
+	orig_dmem = record->orig_dmem;
+	pthread_mutex_unlock(&g_mmap_mutex);
+
+	offset = *vmem - vmem_base;
+	if (offset >= orig_dmem.size) {
+		bmlib_log(BMLIB_MEMORY_LOG_TAG, BMLIB_LOG_ERROR,
+			"bm_mem_vmem_to_device_mem_u64 offset out of range, vmem = 0x%llx, offset = 0x%llx\n",
+			*vmem, offset);
+		return BM_ERR_PARAM;
+	}
+
+	*dmem = orig_dmem;
+	device_addr = bm_mem_get_device_addr_u64(orig_dmem);
+	dmem->u.device.device_addr = device_addr + offset;
+	dmem->size = orig_dmem.size - offset;
+	return BM_SUCCESS;
+#else
+	UNUSED(vmem);
+	UNUSED(dmem);
+	return BM_ERR_FAILURE;
+#endif
 }
 /*
   use his funtion to make cache of the device memory invalid
@@ -2381,11 +2611,17 @@ bm_status_t bm_mem_unmap_device_mem(bm_handle_t handle, void *vmem, int size)
 	}
 #ifdef __linux__
 	unsigned int aligned_size = (size + PAGE_SIZE - 1) & (~(PAGE_SIZE - 1));
+
+	mmap_record_untrack((u64)vmem);
 	(void)munmap(vmem, aligned_size);
 #endif
 #else
+#ifdef __linux__
+	mmap_record_untrack((u64)vmem);
+#else
 	UNUSED(handle);
 	UNUSED(vmem);
+#endif
 	UNUSED(size);
 #endif
 	return BM_SUCCESS;
@@ -2421,14 +2657,32 @@ bm_status_t bm_mem_unmap_device_mem_u64(bm_handle_t handle, void *vmem, u64 size
 	}
 #ifdef __linux__
 	unsigned long long aligned_size = (size + PAGE_SIZE - 1) & (~(PAGE_SIZE - 1));
+
+	mmap_record_untrack((u64)vmem);
 	(void)munmap(vmem, aligned_size);
 #endif
 #else
+#ifdef __linux__
+	mmap_record_untrack((u64)vmem);
+#else
 	UNUSED(handle);
 	UNUSED(vmem);
+#endif
 	UNUSED(size);
 #endif
 	return BM_SUCCESS;
+}
+
+static void mbox_wait_copy(bm_handle_t handle)
+{
+	unsigned int chipid = 0;
+
+	if (handle == nullptr)
+		return;
+	if (bm_get_chipid(handle, &chipid) != BM_SUCCESS)
+		return;
+	if (chipid == BM_CHIP_ID_84X6)
+		bm_thread_sync(handle);
 }
 
 bm_status_t bm_memcpy_s2d(bm_handle_t handle, bm_device_mem_t dst, void *src)
@@ -3193,6 +3447,8 @@ bm_status_t bm_memcpy_d2s(bm_handle_t handle, void *dst, bm_device_mem_t src)
 			__LINE__);
 		return BM_ERR_DEVNOTREADY;
 	}
+	if (handle->misc_info.chipid == BM_CHIP_ID_84X6)
+		mbox_wait_copy(handle);
 
 	if (!bm_device_mem_range_valid(handle, src)) {
 		return BM_ERR_PARAM;
@@ -3811,9 +4067,6 @@ bm_status_t bm_memcpy_d2d_with_core(bm_handle_t handle, bm_device_mem_t dst,
 		bm_init_basic_func_id(handle);
 		f_id = bm_get_basic_func_id(handle, "sg_api_memcpy", core_id);
 		ret = tpu_kernel_launch_from_multi_cores(handle, f_id, (void *)(&api), sizeof(bm_api_memcpy_t), 1, 1);
-		if (BM_SUCCESS == ret) {
-			ret = bm_sync_api_from_core(handle, core_id);
-		}
 	} else if (bm_is_dynamic_loading(handle)) {
 		bm_init_basic_func_id(handle);
 		f_id = bm_get_basic_func_id(handle, "sg_api_memcpy", core_id);
@@ -3907,9 +4160,6 @@ bm_status_t bm_memcpy_d2d_stride_with_core(bm_handle_t     handle,
 		bm_init_basic_func_id(handle);
 		f_id = bm_get_basic_func_id(handle, "sg_api_memcpy_wstride", core_id);
 		ret = tpu_kernel_launch_from_multi_cores(handle, f_id, (void *)(&api), sizeof(bm_api_memcpy_wstride_t), 1, 1);
-		if (BM_SUCCESS == ret) {
-			ret = bm_sync_api_from_core(handle, core_id);
-		}
 	} else if (bm_is_dynamic_loading(handle)) {
 		bm_init_basic_func_id(handle);
 		f_id = bm_get_basic_func_id(handle, "sg_api_memcpy_wstride", core_id);
@@ -3962,9 +4212,6 @@ bm_status_t bm_memcpy_d2d_byte_with_core(bm_handle_t handle, bm_device_mem_t dst
 		}
 		f_id = bm_get_basic_func_id(handle, "sg_api_memcpy_byte", core_id);
 		ret = tpu_kernel_launch_from_multi_cores(handle, f_id, (void *)(&api), sizeof(bm_api_memcpy_byte_t), 1, 1);
-		if (BM_SUCCESS == ret) {
-			ret = bm_sync_api_from_core(handle, core_id);
-		}
 	} else if (bm_is_dynamic_loading(handle)) {
 		ret = bm_init_basic_func_id(handle);
 		if (ret != BM_SUCCESS) {

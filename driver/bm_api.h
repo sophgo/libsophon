@@ -151,6 +151,7 @@ int bmdrv_api_init(struct bm_device_info *bmdi, u32 core, u32 channel);
 void bmdrv_api_deinit(struct bm_device_info *bmdi, u32 core, u32 channel);
 int bmdrv_send_api(struct bm_device_info *bmdi, struct file *file, unsigned long arg, bool flag, bool api_from_userspace);
 int bmdrv_query_api(struct bm_device_info *bmdi, struct file *file, unsigned long arg);
+int bmdrv_set_core_affinity(struct bm_device_info *bmdi, struct file *file, unsigned long arg);
 int bmdrv_thread_sync_api(struct bm_device_info *bmdi, struct file *file, unsigned long arg);
 int bmdrv_handle_sync_api(struct bm_device_info *bmdi, struct file *file, unsigned long arg);
 int bmdrv_device_sync_api(struct bm_device_info *bmdi);

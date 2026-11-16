@@ -158,11 +158,21 @@ void ComputeMemory::Destroy(const std::string &net_name, uint64_t size) {
       continue;
     }
 
-    // resize context
-    if ((m_users[core_mask].begin())->first < size && context.use_count() > 1) {
-      BMRT_ASSERT(context->Reuse());
-      Sync(core_mask);
-      context->Resize((m_users[core_mask].begin())->first);
+    // Shrink the shared buffer down to the largest size still requested by the
+    // remaining users of *this* context.  m_users records the size each net
+    // asked for when it joined; a value of 0 means "I just reuse the buffer
+    // that is already there", NOT "I need zero bytes".  Never shrink to 0, and
+    // never dereference begin() on an empty map.
+    if (context.use_count() > 1 && !m_users[core_mask].empty()) {
+      uint64_t remain_max = m_users[core_mask].begin()->first; // greater<> => max
+      if (remain_max > 0 && remain_max < size && context->Reuse()) {
+        Sync(core_mask);
+        context->Resize(remain_max);
+      } else if (remain_max < size) {
+        BMRT_LOG(DEBUG,
+                 "keep context size 0x%lx for %s: remaining users ask for 0x%lx",
+                 context->Size(), net_name.c_str(), remain_max);
+      }
     }
   }
 }

@@ -57,7 +57,7 @@ else
 84X6_OBJ += 84x6_pcie.o 84x6_irq.o 84x6_smbus.o 84x6_topology.o
 endif
 84X6_OBJ += 84x6_gmem.o 84x6_cdma.o 84x6_clkrst.o 84x6_card.o  84x6_base64.o 84x6_task.o \
-		84x6_shmem.o 84x6_tsh.o	84x6_msgfifo.o 84x6_perf.o 84x6_flash.o 84x6_timer.o 84x6_debug.o
+		84x6_shmem.o 84x6_tsh.o	84x6_msgfifo.o 84x6_perf.o 84x6_flash.o 84x6_timer.o 84x6_debug.o 84x6_mbox.o
 84X6_OBJ := $(addprefix $(84X6_DIR)/, $(84X6_OBJ))
 VPP_DIR ?= vpp
 ifeq ($(SOC_MODE), 0)

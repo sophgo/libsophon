@@ -28,8 +28,10 @@ static const struct bm_bar_info bm84x6_pcie_x8_0_bar_layout[] = {
      .bar1_part_info[2] = { 0x008000, 0x004000, 0x21308000}, // x8_0 ctrl
      .bar1_part_info[3] = { 0x00C000, 0x010000, 0x21790000}, // pcie_sub_cfg
      .bar1_part_info[4] = { 0x01C000, 0x001000, 0x217a0000}, // msi cfg
-     /* C2C topology matrix window: BAR1 off 0x1D000 -> dev 0x1004000000 */
-     .bar1_part_info[5] = { 0x01D000, 0x004000, 0x1004000000},
+     /* TSH IPC shmem + C2C topology matrix: one 16KB window, linearly
+      * mapped from dev 0x1081C00000. shmem owns the first 4KB; the
+      * N*N c2c matrix lives at dev 0x1081C01000 (12KB, 8 chips=1.5KB). */
+     .bar1_part_info[5] = { 0x01D000, 0x004000, 0x1081C00000},
      .bar1_part_info[6] = { 0x021000, 0x004000, 0x20b00000}, // x4_0 atu
      .bar1_part_info[7] = { 0x025000, 0x001000, 0x20800000}, // x4_0 dbi
 
@@ -53,8 +55,10 @@ static const struct bm_bar_info bm84x6_pcie_x8_0_bar_layout[] = {
      .bar1_part_info[5] = { 0x05D000, 0x001000, 0x27090000},
      .bar1_part_info[6] = { 0x05E000, 0x002000, 0x05025000},
      .bar1_part_info[7] = { 0x060000, 0x001000, 0x21000000},
-     /* C2C topology matrix window: BAR1 off 0x61000 -> dev 0x1004000000 */
-     .bar1_part_info[8] = { 0x061000, 0x004000, 0x1004000000},
+     /* TSH IPC shmem + C2C topology matrix: one 16KB window, linearly
+      * mapped from dev 0x1081C00000. shmem owns the first 4KB; the
+      * N*N c2c matrix lives at dev 0x1081C01000 (12KB, 8 chips=1.5KB). */
+     .bar1_part_info[8] = { 0x061000, 0x004000, 0x1081C00000},
      /* TPU_SYS_REG (gating/soft-reset ctrl): BAR1 off 0x65000 -> dev 0x26d09000 */
      .bar1_part_info[9] = { 0x065000, 0x001000, 0x26d09000},
      /* per-core C906 windows (start_c906): TPU_REG + SCH_FIFO/TXP_SYS(incl. RVBA) */
@@ -70,8 +74,11 @@ static const struct bm_bar_info bm84x6_pcie_x8_0_bar_layout[] = {
       * TSH_DONE, TPUSYS_MSG): BAR1 off 0x092000 -> dev 0x26d06000.
       * iATU index == part index; 19-21 are free (18 = BAR4->C2C, 22-30 multi-function). */
      .bar1_part_info[19] = { 0x092000, 0x003000, 0x26d06000},
-     /* host<->fw shared mem (API packages, 256*4KB): BAR1 off 0x095000 -> dev 0x24000000 */
-     .bar1_part_info[20] = { 0x095000, 0x100000, 0x24000000},
+     /* host<->fw shared mem (API packages, 256*4KB): BAR1 off 0x095000 ->
+      * dev 0x1081000000 (the scalar firmware's SHM_BASE_ADDR in DDR; see
+      * TPU_84X6_SHMEM_BASE_ADDR in bm_io.h). NOT 0x24000000 - that is only
+      * the TPU LMEM alias in the C906's local view. */
+     .bar1_part_info[20] = { 0x095000, 0x100000, 0x1081000000},
 
      .bar2_len = 0x4000,
      .bar2_dev_start = 0,
@@ -93,8 +100,10 @@ static const struct bm_bar_info bm84x6_pcie_x4_0_bar_layout[] = {
      .bar1_part_info[2] = { 0x008000, 0x004000, 0x21300000}, // x4_0 ctrl
      .bar1_part_info[3] = { 0x00C000, 0x010000, 0x21790000}, // pcie_sub_cfg
      .bar1_part_info[4] = { 0x01C000, 0x001000, 0x217a0000}, // msi cfg
-     /* C2C topology matrix window: BAR1 off 0x1D000 -> dev 0x1004000000 */
-     .bar1_part_info[5] = { 0x01D000, 0x004000, 0x1004000000},
+     /* TSH IPC shmem + C2C topology matrix: one 16KB window, linearly
+      * mapped from dev 0x1081C00000. shmem owns the first 4KB; the
+      * N*N c2c matrix lives at dev 0x1081C01000 (12KB, 8 chips=1.5KB). */
+     .bar1_part_info[5] = { 0x01D000, 0x004000, 0x1081C00000},
 
      .bar1_part_info[6] = { 0x021000, 0x004000, 0x20300000}, // x8_0 atu
      .bar1_part_info[7] = { 0x025000, 0x001000, 0x20000000}, // x8_0 dbi
@@ -120,8 +129,10 @@ static const struct bm_bar_info bm84x6_pcie_x4_0_bar_layout[] = {
      .bar1_part_info[5] = { 0x05D000, 0x001000, 0x27090000},
      .bar1_part_info[6] = { 0x05E000, 0x002000, 0x05025000},
      .bar1_part_info[7] = { 0x060000, 0x001000, 0x21000000},
-     /* C2C topology matrix window: BAR1 off 0x61000 -> dev 0x1004000000 */
-     .bar1_part_info[8] = { 0x061000, 0x004000, 0x1004000000},
+     /* TSH IPC shmem + C2C topology matrix: one 16KB window, linearly
+      * mapped from dev 0x1081C00000. shmem owns the first 4KB; the
+      * N*N c2c matrix lives at dev 0x1081C01000 (12KB, 8 chips=1.5KB). */
+     .bar1_part_info[8] = { 0x061000, 0x004000, 0x1081C00000},
      /* TPU_SYS_REG (gating/soft-reset ctrl): BAR1 off 0x65000 -> dev 0x26d09000 */
      .bar1_part_info[9] = { 0x065000, 0x001000, 0x26d09000},
      /* per-core C906 windows (start_c906): TPU_REG + SCH_FIFO/TXP_SYS(incl. RVBA) */
@@ -137,8 +148,11 @@ static const struct bm_bar_info bm84x6_pcie_x4_0_bar_layout[] = {
       * TSH_DONE, TPUSYS_MSG): BAR1 off 0x092000 -> dev 0x26d06000.
       * iATU index == part index; 19-21 are free (18 = BAR4->C2C, 22-30 multi-function). */
      .bar1_part_info[19] = { 0x092000, 0x003000, 0x26d06000},
-     /* host<->fw shared mem (API packages, 256*4KB): BAR1 off 0x095000 -> dev 0x24000000 */
-     .bar1_part_info[20] = { 0x095000, 0x100000, 0x24000000},
+     /* host<->fw shared mem (API packages, 256*4KB): BAR1 off 0x095000 ->
+      * dev 0x1081000000 (the scalar firmware's SHM_BASE_ADDR in DDR; see
+      * TPU_84X6_SHMEM_BASE_ADDR in bm_io.h). NOT 0x24000000 - that is only
+      * the TPU LMEM alias in the C906's local view. */
+     .bar1_part_info[20] = { 0x095000, 0x100000, 0x1081000000},
 
      .bar2_len = 0x4000,
      .bar2_dev_start = 0,

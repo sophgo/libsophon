@@ -327,6 +327,24 @@ bool Bmruntime::setup_cmd_context(ModelCtx* model_ctx,
         m_profile->record_cmd_data(core_idx, ENGINE_SDMA, cmd_buf.data(), cmd_word_num * 4, cmd_buf_addr);
         stage->core_commands[core_idx].sdma_mem.Init("sdma", m_handles[devid], pmem, cmd_buf.data(), m_flags&BM_RUNTIME_CHECK_MEM);
     }
+
+    // ENGINE_CDMA: iterate cdma_commands vector (one Binary per CDMA port)
+    auto cdma_commands = core_commands->Get(core_idx)->cdma_commands();
+    if (cdma_commands && cdma_commands->size() > 0) {
+      for (uint32_t i = 0; i < cdma_commands->size() && i < 2; i++) {
+        u32 cdma_cmd_byte = cdma_commands->Get(i)->size();
+        if (cdma_cmd_byte == 0) continue;
+        cmd_word_num = cdma_cmd_byte / sizeof(u32);
+        u64 cmd_buf_addr = alloc_device_mem(devid, pmem, cmd_word_num, "cdma_cmd_mem", 4);
+        std::vector<u32> cmd_buf(cmd_word_num);
+        auto p_cmd_buf = cmd_buf.data();
+        model_ctx->read_binary(cdma_commands->Get(i), (u8 *)p_cmd_buf);
+        m_profile->record_cmd_data(core_idx, ENGINE_CDMA, cmd_buf.data(), cmd_word_num * 4, cmd_buf_addr);
+        BmMemory cdma_entry;
+        cdma_entry.Init("cdma", m_handles[devid], pmem, cmd_buf.data(), m_flags&BM_RUNTIME_CHECK_MEM);
+        stage->core_commands[core_idx].cdma_mem.push_back(std::move(cdma_entry));
+      }
+    }
   }
 
   return true;
@@ -338,7 +356,7 @@ void Bmruntime::trace()
   fprintf(stderr, "*** bmruntime trace: ***\n");
   fprintf(stderr, "============ check coeff =============\n");
   for (int i = 0; i < m_device_num; i++) {
-    err_count += MemoryManager::Instance(i)->coeffMemory()->Check();
+    err_count += MemoryManager::Instance(m_handles[i])->coeffMemory()->Check();
   }
   int net_num = m_net_ctx_v.size();
   for (int i = 0; i < net_num; i++) {
@@ -831,7 +849,7 @@ bool Bmruntime::fill_net_ctx(
   if (m_flags & BM_RUNTIME_SHARE_DYNMEM) {
     // allocate memory for core 0, all net use the same memory, and the size is the max neuron size of all stages
     auto dev_id = net_ctx->device_id;
-    auto mem = MemoryManager::Instance(dev_id)->computeMemory();
+    auto mem = MemoryManager::Instance(m_handles[dev_id])->computeMemory();
     auto name = net_ctx->net_name + "_" + std::to_string((uint64_t)this);
     auto compute_context =
       mem->Create(name, model_neuron_size, 1, true);
@@ -877,7 +895,7 @@ bool Bmruntime::fill_net_ctx(
       stages[stage_idx].coeff_offset = get_coeff_in_device(model_ctx, stage->coeff_mem());
     } else {
       std::string net_name = net_ctx->net_name + "_" + std::to_string((uint64_t)this);
-      stages[stage_idx].coeff_offset = MemoryManager::Instance(devid)->coeffMemory()
+      stages[stage_idx].coeff_offset = MemoryManager::Instance(m_handles[devid])->coeffMemory()
             ->Register(model_ctx, stage->coeff_mem(), net_name, backend_->addr_layout());
     }
 
@@ -927,34 +945,47 @@ bool Bmruntime::fill_net_ctx(
 
 bool Bmruntime::cascade_insert_net(int net_idx, net_ctx_t *net_ctx,
                                    const std::string &main_name) {
-  if (net_ctx->device_id == 0 && net_ctx->step_id == 0) {
-    // fisrt step
-    net_cascade_t nc;
-    nc.is_dynamic = net_ctx->is_dynamic;
-    nc.addr_mode = net_ctx->addr_mode;
-    nc.main_name = main_name;
-    nc.num_device = net_ctx->device_id + 1;
-    nc.step_ids.push_back({net_idx});
-    m_net_cascade_v.emplace_back(nc);
-    return true;
-  }
+  const uint32_t step_id = net_ctx->step_id;
   for (auto &v : m_net_cascade_v) {
     if (v.main_name == main_name) {
       if (v.num_device <= (int)net_ctx->device_id) {
         v.num_device = net_ctx->device_id + 1;
       }
-      if (net_ctx->step_id == v.step_ids.size() - 1) {
-        v.step_ids[net_ctx->step_id].push_back(net_idx);
-        return true;
-      } else if (net_ctx->step_id == v.step_ids.size()) {
-        v.step_ids.push_back({net_idx});
-        return true;
+      // Steps that are not loaded in this process are left empty, which happens
+      // in cmodel multi-process mode (see BMRT_CASCADE_FILTER_DEV_ID).
+      if (step_id >= v.step_ids.size()) {
+        v.step_ids.resize(step_id + 1);
       }
-      break;
+      v.step_ids[step_id].push_back(net_idx);
+      return true;
     }
   }
-  BMRT_LOG(WRONG, "Error: load net[%s] failed", main_name.c_str());
-  return false;
+
+  // The cascade net has not been created yet, it is normally created by the
+  // fisrt step (device_id 0, step 0). In cmodel multi-process mode each process
+  // only loads the nets of its own device_id, so the process of a non-zero
+  // device may never see that step: allow any step to create the cascade net
+  // when the cascade filter is enabled.
+  if ((net_ctx->device_id != 0 || step_id != 0) &&
+      m_cascade_filter_dev_id < 0) {
+    BMRT_LOG(WRONG, "Error: load net[%s] failed, missing first step "
+             "(device_id=0, step=0)", main_name.c_str());
+    return false;
+  }
+  if (step_id != 0) {
+    BMRT_LOG(INFO, "cascade net[%s] has no step 0 in this process, "
+             "create it from device_id=%d, step=%u", main_name.c_str(),
+             net_ctx->device_id, step_id);
+  }
+  net_cascade_t nc;
+  nc.is_dynamic = net_ctx->is_dynamic;
+  nc.addr_mode = net_ctx->addr_mode;
+  nc.main_name = main_name;
+  nc.num_device = net_ctx->device_id + 1;
+  nc.step_ids.resize(step_id + 1);
+  nc.step_ids[step_id].push_back(net_idx);
+  m_net_cascade_v.emplace_back(nc);
+  return true;
 }
 
 struct tensor_info_t {
@@ -1274,7 +1305,7 @@ bool Bmruntime::cascade_net_init(const Net* net, int net_idx, net_ctx_t* net_ctx
       net_ctx->device_id = net->cascade()->device_id() % m_device_num;
       net_ctx->step_id = net->cascade()->step();
       net_ctx->in_cascade = true;
-      auto ret = cascade_insert_net(net_idx, net_ctx, main_name);
+      auto ret = cascade_insert_net(m_net_ctx_v.size(), net_ctx, main_name);
       if (false == ret) {
         return false;
       }
@@ -1350,7 +1381,7 @@ bool Bmruntime::load_bmodel_net(ModelCtx* model_ctx, int net_idx, net_ctx_t* net
     net_stage->cpu_mem_size = param->cpu_mem_size();
     net_stage->cpu_addr = nullptr;
 
-    auto coeff_mem = MemoryManager::Instance(devid)->coeffMemory();
+    auto coeff_mem = MemoryManager::Instance(m_handles[devid])->coeffMemory();
     mem_pair_t mem_pair = {
         bm_mem_get_device_addr_u64(coeff_mem->GetCoeffDeviceMem()),
         bm_mem_get_device_size_u64(coeff_mem->GetCoeffDeviceMem())};
@@ -1393,6 +1424,7 @@ bool Bmruntime::load_bmodel_net(ModelCtx* model_ctx, int net_idx, net_ctx_t* net
   net_ctx->mem_info_dict.emplace("gdma_cmd_mem", bmem_info.gdma_cmd_mem_size);
   net_ctx->mem_info_dict.emplace("hau_cmd_mem", bmem_info.hau_cmd_mem_size);
   net_ctx->mem_info_dict.emplace("sdma_cmd_mem", bmem_info.sdma_cmd_mem_size);
+  net_ctx->mem_info_dict.emplace("cdma_cmd_mem", bmem_info.cdma_cmd_mem_size);
   net_ctx->mem_info_dict.emplace("neuron_mem", bmem_info.neuron_mem_size);
   net_ctx->mem_info_dict.emplace("coeff_mem", bmem_info.coeff_mem_size);
   net_ctx->mem_info_dict.emplace("dynamic_ir_mem", bmem_info.dynamic_ir_mem_size);
@@ -1407,6 +1439,15 @@ bool Bmruntime::load_bmodel_net(ModelCtx* model_ctx, int net_idx, net_ctx_t* net
 bool Bmruntime::load_bmodel_net(ModelCtx* model_ctx, int net_idx, bool in_device, const mem_info_t *mem_info)
 {
   auto net = model_ctx->model()->net()->Get(net_idx);
+
+  if (m_cascade_filter_dev_id >= 0) {
+    if (net->cascade() && net->cascade()->device_id() != m_cascade_filter_dev_id) {
+      BMRT_LOG(INFO, "Filter net[%s] cascade device_id[%d] != filter_dev_id[%d], skip",
+               net->name()->c_str(), net->cascade()->device_id(), m_cascade_filter_dev_id);
+      return true;
+    }
+  }
+
   for (auto each_net : m_net_ctx_v) {
     if (each_net->net_name == net->name()->str()) {
       BMRT_LOG(WARNING, "Warning: Net[%s] exist, does not load again", net->name()->c_str());
@@ -1737,7 +1778,7 @@ bool Bmruntime::update_net_coeff(
 {
   auto net = model_ctx->model()->net()->Get(net_idx);
   auto param = net->parameter()->Get(0); // only update stage 0
-  MemoryManager::Instance(0)->coeffMemory()->Update( //default for soc device, only device 0
+  MemoryManager::Instance(m_handles[0])->coeffMemory()->Update( //default for soc device, only device 0
       model_ctx, param->coeff_mem(), mem_idx, weight_idx, file_data, start_position);
   return true;
 }
@@ -2240,7 +2281,7 @@ void Bmruntime::set_device_mem_info(ModelCtx* model_ctx, const mem_info_t* mem_i
     return;
   }
   // TODO: refactor
-  auto inst = MemoryManager::Instance(0);
+  auto inst = MemoryManager::Instance(m_handles[0]);
   std::string name = net_name + "_" + std::to_string((uint64_t)this);
   // init basic info
   alloc_mem = false;

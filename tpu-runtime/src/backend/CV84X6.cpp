@@ -29,10 +29,7 @@ void Launcher_CV84X6::fill_api_info(const tpu_net_info_t &net_info,
   const std::vector<tpu_tensor_info_t> &input_info = net_info.input_info;
   const std::vector<tpu_tensor_info_t> &output_info = net_info.output_info;
   api_info.api_data.resize(net_info.core_commands.size());
-  int base_message_id = 0;
-  for (auto core_id : net_info.core_list) {
-    base_message_id |= (1 << core_id);
-  }
+
   // Check kernel_func_ids for dynamic loading support
   bool use_dynamic_loading = (net_info.kernel_func_ids.size() > 0);
   if (use_dynamic_loading) {
@@ -45,13 +42,16 @@ void Launcher_CV84X6::fill_api_info(const tpu_net_info_t &net_info,
         net_info.core_commands[core_idx].cmd_info;
 
     u32 api_buffer_size =
-        sizeof(int) +
-        (input_info.size() * (sizeof(u64) * 2 + sizeof(u32))) + // input
-        sizeof(int) +
-        (output_info.size() * (sizeof(u64) * 2 + sizeof(u32))) + // output
-        sizeof(u64) * 2 +
-        (sizeof(int) * 2 + sizeof(u32) * 2) * cmd_info.size() + sizeof(int) +
-        4 * sizeof(u64) + sizeof(int); // base message id
+        sizeof(int) +                                            // input numbers
+        (input_info.size() * (sizeof(u64) * 2 + sizeof(u32))) +  // in_numbers * (input ddr + middle ddr + tensor_size)
+        sizeof(int) +                                            // output numbers
+        (output_info.size() * (sizeof(u64) * 2 + sizeof(u32))) + // out_numbers * (output ddr + middle ddr + tensor_size)
+        sizeof(u64) * 2 +                                        // bdc_cmd_addr + gdma_cmd_addr
+        sizeof(int) +                                            // cmd_group_nums (cmd_info.size())
+        (sizeof(int) * 2 + sizeof(u32) * 2) * cmd_info.size() +  // (bdc_cmd_num+gdma_cmd_num + bdc_cmd_byte_size + gdma_cmd_byte_size) * cmd_group_nums
+        4 * sizeof(u64) +                                        // coeff_start_addr + neuron_start_addr + io_start_addr + io_mem_offset
+        sizeof(u32) +                                            // cdma_port_num
+        2 * 12;                                                  // 2 cdma descs, 12B each (packed sg_api_cmd_descriptor: u32 num @0 + u64 addr @4), MAX_CDMA_NUM=2
     // Use dynamic kernel function ID if available, otherwise fallback to static API ID
     if (use_dynamic_loading) {
       api_info.api_id.push_back(net_info.kernel_func_ids[core_idx]);
@@ -137,8 +137,22 @@ void Launcher_CV84X6::fill_api_info(const tpu_net_info_t &net_info,
     *(u64 *)p_api = net_info.io_mem_offset;
     p_api = (u64 *)p_api + 1;
 
-    *((int *)p_api) = base_message_id;
-    p_api = ((u32 *)p_api) + 1;
+    u32 cdma_port_num = 0;
+    for (int i = 0; i < 2; ++i) {
+      if (net_info.core_commands[core_idx].cdma_cmd_addrs[i] != 0) {
+        cdma_port_num++;
+      }
+    }
+    *(u32 *)p_api = cdma_port_num;
+    p_api = (u8 *)p_api + 4;
+    for (int i = 0; i < 2; ++i) {
+      u32 num = net_info.core_commands[core_idx].cdma_cmd_nums[i];
+      u64 addr = net_info.core_commands[core_idx].cdma_cmd_addrs[i];
+      *(u32 *)p_api = num;
+      p_api = (u8 *)p_api + 4;
+      *(u64 *)p_api = addr;
+      p_api = (u8 *)p_api + 8;
+    }
   }
 
   BMRT_LOG_RUN(DEBUG, {
@@ -171,9 +185,8 @@ void Launcher_CV84X6::fill_api_info(const tpu_net_info_t &net_info,
                net_info.core_commands[core_idx].gdma_cmd_addr);
     }
     BMRT_LOG(DEBUG,
-             "coeff_addr=0x%llx, neuron_addr=0x%llx , base_message_id=%d",
-             net_info.coeff_start_addr, net_info.neuron_start_addr[0],
-             base_message_id);
+             "coeff_addr=0x%llx, neuron_addr=0x%llx",
+             net_info.coeff_start_addr, net_info.neuron_start_addr[0]);
   });
 }
 

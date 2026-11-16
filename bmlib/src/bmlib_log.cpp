@@ -15,6 +15,10 @@
 #include "syslog.h"
 #include "pthread.h"
 #include "bmlib_utils.h"
+#ifndef BMLIB_GIT_VERSION
+#define BMLIB_GIT_VERSION "unknown"
+#endif
+__attribute__((used)) static const char bmlib_git_version[] = "version: " BMLIB_GIT_VERSION;
 #else
 #endif
 

@@ -17,8 +17,14 @@
 #include <linux/seq_file.h>
 #include <linux/proc_fs.h>
 #include <linux/jiffies.h>
+#include <linux/interrupt.h>
+#ifdef SOC_MODE
+#include <linux/of_irq.h>
+#endif
 
 #include "84x6_task.h"
+#include "84x6_debug.h"
+#include "84x6_mbox.h"
 #include "84x6_shmem.h"
 #include "84x6_tsh.h"
 
@@ -117,40 +123,39 @@ static DEFINE_SPINLOCK(kernel_fifo_lock);
 extern int test_wakeup_consumer_thread(void *data);
 extern struct proc_dir_entry *bmdi_folder;
 
-#define SHM_SIZE 0x400000
-#define SHM_BASE_ADDR (0x1080000000UL)  /* after 4x256M scalar parks */
+#define SHM_MSG_RESERVE_SIZE 0x400000
 #define SHM_LOG_MEM_SIZE (0x200000)
 #define NUM_CORES 4
-#define SHM_VERSION_BUFFER_SIZE 128
 
+static uint32_t scaler_log_cap(void)
+{
+    return SHM_LOG_MEM_SIZE - offsetof(struct shared_scaler_info, buffer);
+}
 
-#define SHM_LOG_BASE_ADDR(core_id) \
-    (SHM_BASE_ADDR + SHM_SIZE + (core_id) * SHM_LOG_MEM_SIZE)
+static u64 scaler_log_phys(struct bm_device_info *bmdi, int core_id)
+{
+    phys_addr_t base = bmdev_shmem_base_addr(bmdi);
 
-struct shared_scaler_info {
-    volatile uint32_t log_enable;
-    volatile uint32_t write_index;
-    volatile uint32_t read_index;
-    volatile uint32_t buffer_size;
-    volatile uint32_t core_id;
-    volatile uint32_t recvmsg_cnt;
-    volatile uint32_t procmsg_cnt;
-    volatile uint32_t running_flag;
-    volatile uint32_t using_flag;
-    volatile uint32_t debug_run_cnt;
-    volatile uint32_t cur_api_id;
-    volatile uint32_t cur_packet_addr;
-    volatile uint32_t cur_group_idx;
-    volatile uint32_t cur_start_core_idx;
-    volatile uint32_t cur_group_num;
-    volatile uint32_t cur_block_num;
-    volatile uint32_t cur_api_result;
-    volatile uint64_t timestamp;
-    volatile uint32_t seq_num;
-    volatile uint32_t dropped_logs;
-    char version_buffer[SHM_VERSION_BUFFER_SIZE];
-    char buffer[0];
-};
+    if (!base)
+        return 0;
+    return (u64)base + SHM_MSG_RESERVE_SIZE + (u64)core_id * SHM_LOG_MEM_SIZE;
+}
+
+void bmdev_set_scaler_log_low(struct bm_device_info *bmdi)
+{
+    phys_addr_t base;
+    u32 low;
+    int i;
+
+    if (!bmdi)
+        return;
+    base = bmdev_shmem_base_addr(bmdi);
+    if (!base)
+        return;
+    low = (u32)((u64)base + SHM_MSG_RESERVE_SIZE);
+    for (i = 0; i < bmdi->cinfo.tpu_core_num; i++)
+        gp_reg_write_idx(bmdi, GP_REG_84X6_FW_STATUS, low, i);
+}
 
 struct core_log_reader {
     struct shared_scaler_info *buffer;
@@ -193,7 +198,9 @@ static int read_core_logs(struct core_log_reader *core, int core_id)
     read_idx = READ_ONCE(core->buffer->read_index);
     buf_size = READ_ONCE(core->buffer->buffer_size);
 
-    if (write_idx == read_idx || buf_size == 0 || buf_size >= SHM_LOG_MEM_SIZE)
+    if (buf_size == 0 || buf_size > scaler_log_cap())
+        return 0;
+    if (write_idx >= buf_size || read_idx >= buf_size || write_idx == read_idx)
         return 0;
 
     log_buf = kmalloc(4096, GFP_KERNEL);
@@ -421,8 +428,6 @@ int bmdev_scaler_log_init(struct bm_device_info *bmdi)
     int i, ret = 0;
 
 #ifndef SOC_MODE
-    /* PCIe: scaler log lives in device DDR (0x1080000000+), which has no
-     * host BAR window; the whole log region is 8MB > bar1 4MB. Skip. */
     pr_info("Multi-Core Log Driver skipped on PCIe mode\n");
     return 0;
 #endif
@@ -432,7 +437,13 @@ int bmdev_scaler_log_init(struct bm_device_info *bmdi)
     memset(cores, 0, sizeof(cores));
 
     for (i = 0; i < bmdi->cinfo.tpu_core_num; i++) {
-        uint64_t addr = SHM_LOG_BASE_ADDR(i);
+        uint64_t addr = scaler_log_phys(bmdi, i);
+
+        if (!addr) {
+            printk(KERN_ERR "Core %d: scaler log phys addr unavailable\n", i);
+            ret = -ENODEV;
+            goto error_cleanup;
+        }
 
         cores[i].vaddr = ioremap(addr, SHM_LOG_MEM_SIZE);
         if (!cores[i].vaddr) {
@@ -447,12 +458,28 @@ int bmdev_scaler_log_init(struct bm_device_info *bmdi)
         cores[i].total_logs = 0;
         cores[i].dropped_logs = 0;
         cores[i].last_timestamp = 0;
+        {
+            uint32_t buf_size = READ_ONCE(cores[i].buffer->buffer_size);
+            uint32_t write_idx = READ_ONCE(cores[i].buffer->write_index);
+            uint32_t read_idx = READ_ONCE(cores[i].buffer->read_index);
+            uint32_t log_cap = scaler_log_cap();
+
+            if (buf_size == 0 || buf_size > log_cap) {
+                WRITE_ONCE(cores[i].buffer->read_index, 0);
+                WRITE_ONCE(cores[i].buffer->write_index, 0);
+                WRITE_ONCE(cores[i].buffer->buffer_size, log_cap);
+            } else if (write_idx >= buf_size || read_idx >= buf_size) {
+                WRITE_ONCE(cores[i].buffer->read_index, 0);
+                WRITE_ONCE(cores[i].buffer->write_index, 0);
+            }
+        }
 
         printk(KERN_INFO "Core %d: mapped at 0x%llx -> %p, buffer_size=%u\n",
                i, addr, cores[i].buffer,
                READ_ONCE(cores[i].buffer->buffer_size));
     }
 
+    wmb();
     ret = create_log_threads(bmdi);
     if (ret) {
         goto error_cleanup;
@@ -469,6 +496,7 @@ int bmdev_scaler_log_init(struct bm_device_info *bmdi)
 
     printk(KERN_INFO "Multi-Core Log Driver Initialized for %d cores\n",
            bmdi->cinfo.tpu_core_num);
+    bmdev_mbox_start(bmdi);
     return 0;
 
   error_cleanup:
@@ -491,6 +519,7 @@ void bmdev_scaler_log_deinit(struct bm_device_info *bmdi)
     /* scaler proc file is reclaimed when bmdev_test_proc_exit removes
      * the per-chip proc directory tree — no separate remove_proc_entry here */
 
+    bmdev_mbox_stop();
     stop_log_threads(bmdi);
 
     for (i = 0; i < bmdi->cinfo.tpu_core_num; i++) {
@@ -500,6 +529,13 @@ void bmdev_scaler_log_deinit(struct bm_device_info *bmdi)
     }
 
     printk(KERN_INFO "Multi-Core Log Driver Exited\n");
+}
+
+struct shared_scaler_info *bmdev_scaler_info(int core_id)
+{
+	if (core_id < 0 || core_id >= NUM_CORES)
+		return NULL;
+	return cores[core_id].buffer;
 }
 
 u32 bmdev_get_scaler_using_flag(int core_id)

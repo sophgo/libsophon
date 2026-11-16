@@ -466,7 +466,7 @@ void Bmruntime::fill_tpu_cmd_info(std::vector<tpu_cmd_info_t> &cmd_info,
     info.bdc_cmd_byte_size = core_commands[core_idx].bdc_cmd_byte[group_idx];
     info.gdma_cmd_byte_size = core_commands[core_idx].gdma_cmd_byte[group_idx];
     cmd_info.push_back(std::move(info));
-  }
+  }   // to do for cdma_id
 }
 /* TODO : refactor by launch_static */
 bool Bmruntime::launch_tpu_subnet(net_ctx_t* net_ctx, net_stage_t* stage, const SUBNET_INFO_T* subnet,
@@ -497,7 +497,17 @@ bool Bmruntime::launch_tpu_subnet(net_ctx_t* net_ctx, net_stage_t* stage, const 
     core_command[core_idx].gdma_cmd_addr =
         stage->core_commands[core_idx].gdma_mem.addr +
         subnet->tpu_info.core_commands[core_idx].gdma_offset;
-    core_command[core_idx].cdma_cmd_addr = 0;
+    memset(core_command[core_idx].cdma_cmd_addrs, 0,
+           sizeof(core_command[core_idx].cdma_cmd_addrs));
+    memset(core_command[core_idx].cdma_cmd_nums, 0,
+           sizeof(core_command[core_idx].cdma_cmd_nums));
+    for (size_t i = 0; i < stage->core_commands[core_idx].cdma_mem.size() &&
+                      i < 2; i++) {
+      core_command[core_idx].cdma_cmd_addrs[i] =
+          stage->core_commands[core_idx].cdma_mem[i].addr;
+      core_command[core_idx].cdma_cmd_nums[i] =
+          stage->core_commands[core_idx].cdma_mem[i].dword_len;
+    }
     core_command[core_idx].hau_cmd_addr =
         stage->core_commands[core_idx].hau_mem.addr;
     core_command[core_idx].sdma_cmd_addr =

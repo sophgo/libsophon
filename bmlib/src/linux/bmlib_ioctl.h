@@ -30,6 +30,7 @@
 #define BMDEV_HANDLE_SYNC_API         _IOW('p', 0x27, unsigned long)
 #define BMDEV_SEND_API_EXT            _IOW('p', 0x28, unsigned long)
 #define BMDEV_QUERY_API_RESULT        _IOW('p', 0x29, unsigned long)
+#define BMDEV_SET_CORE_AFFINITY       _IOW('p', 0x2a, unsigned long)
 
 #define BMDEV_GET_MISC_INFO           _IOWR('p', 0x30, unsigned long)
 #define BMDEV_UPDATE_FW_A9            _IOW('p',  0x31, unsigned long)

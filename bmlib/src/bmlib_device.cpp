@@ -222,7 +222,10 @@ bm_device::~bm_device()
 	}
 	printf("cmodel_deinit complete\n");
 
-	dlclose(cmodel_so_handle_);
+	// dlopen() can fail (e.g. the firmware was already loaded by another
+	// component via RTLD_GLOBAL); dlclose(NULL) would then crash in _dl_close.
+	if (cmodel_so_handle_)
+		dlclose(cmodel_so_handle_);
 }
 
 u64 bm_device::bm_device_alloc_mem(u64 size)

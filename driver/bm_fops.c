@@ -95,8 +95,11 @@ static int bmdev_open(struct inode *inode, struct file *file)
 		h_info->h_send_api_seq[i] = 0ULL;
 		h_info->h_cpl_api_seq[i] = 0ULL;
 	}
+	atomic_set(&h_info->h_api_inflight, 0);
 	init_waitqueue_head(&h_info->h_msg_done);
 	mutex_init(&h_info->h_api_seq_mutex);
+	h_info->core_start = 0;
+	h_info->core_num = 0;
 
 	mutex_lock(&bmdi->gmem_info.gmem_mutex);
 	thd_info = bmdrv_create_thread_info(h_info, open_pid);
@@ -738,10 +741,15 @@ static long bm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		}
 		break;
 
+	case BMDEV_SET_CORE_AFFINITY:
+		ret = bmdrv_set_core_affinity(bmdi, file, arg);
+		break;
+
 	case BMDEV_THREAD_SYNC_API:
 		if (bmdi->status_sync_api == 0) {
 			ret = bmdrv_thread_sync_api(bmdi, file, arg);
-			bmdi->status_sync_api = ret;
+			if (bmdi->cinfo.chip_id != BM_CHIP_ID_84X6)
+				bmdi->status_sync_api = ret;
 		} else {
 			pr_err("bm-sophon%d: TPU SYS hang\n",bmdi->dev_index);
 			ret = -EBUSY;
@@ -755,7 +763,8 @@ static long bm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case BMDEV_HANDLE_SYNC_API:
 		if (bmdi->status_sync_api == 0) {
 			ret = bmdrv_handle_sync_api(bmdi, file, arg);
-			bmdi->status_sync_api = ret;
+			if (bmdi->cinfo.chip_id != BM_CHIP_ID_84X6)
+				bmdi->status_sync_api = ret;
 		} else {
 			pr_err("bm-sophon%d: TPU SYS hang\n",bmdi->dev_index);
 			ret = -EBUSY;
@@ -765,7 +774,8 @@ static long bm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case BMDEV_DEVICE_SYNC_API:
 		if (bmdi->status_sync_api == 0) {
 			ret = bmdrv_device_sync_api(bmdi);
-			bmdi->status_sync_api = ret;
+			if (bmdi->cinfo.chip_id != BM_CHIP_ID_84X6)
+				bmdi->status_sync_api = ret;
 		} else {
 			pr_err("bm-sophon%d: TPU SYS hang\n",bmdi->dev_index);
 			ret = -EBUSY;
@@ -1255,9 +1265,12 @@ static long bm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			api_pid = current->pid;
 			thd_info = bmdrv_find_thread_info(h_info, api_pid);
 
-			if (!thd_info)
-				ret = -EFAULT;
-			else
+			if (!thd_info) {
+				bm_profile_t zero_profile = { 0 };
+
+				ret = copy_to_user((unsigned long __user *)arg,
+						&zero_profile, sizeof(bm_profile_t));
+			} else
 				ret = copy_to_user((unsigned long __user *)arg,
 						&thd_info->profile, sizeof(bm_profile_t));
 			mutex_unlock(&bmdi->gmem_info.gmem_mutex);
