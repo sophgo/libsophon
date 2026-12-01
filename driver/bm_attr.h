@@ -47,6 +47,17 @@ enum bm_freq_scaling_caller {
 	FREQ_CALLER_BUTT
 };
 
+#define BM_THERMAL_FILTER_WINDOW 20
+
+struct bm_thermal_filter {
+	int index;
+	int read_cnt;
+	int r1[BM_THERMAL_FILTER_WINDOW];
+	int r2[BM_THERMAL_FILTER_WINDOW];
+	int r3[BM_THERMAL_FILTER_WINDOW];
+	struct mutex lock;
+};
+
 struct bm_thermal_info {
 	int elapsed_temp[BM_THERMAL_WINDOW_WIDTH];
 	int idx;
@@ -88,6 +99,7 @@ struct bm_chip_attr {
 	bool fan_control;
 	int led_status;
 	struct bm_thermal_info thermal_info;
+	struct bm_thermal_filter thermal_filter;
 
 	int (*bm_card_attr_init)(struct bm_device_info *);
 	void (*bm_card_attr_deinit)(struct bm_device_info *);

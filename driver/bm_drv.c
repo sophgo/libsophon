@@ -118,25 +118,55 @@ void bmdrv_post_api_process(struct bm_device_info *bmdi,
 	u32 api_duration = 0;
 	u32 api_result = 0;
 	u32 func_id = 0;
+	u32 max_len;
+	u32 sw_rp;
+	u32 step;
 
-	next_rp = bmdev_msgfifo_add_pointer(bmdi, bmdi->api_info[core_id][channel].sw_rp, offsetof(bm_kapi_header_t, api_id) / sizeof(u32));
+	max_len = bmdi->cinfo.share_mem_size / BM_MSGFIFO_CHANNEL_NUM;
+	if (core_id < 0 || core_id >= BM_MAX_CORE_NUM || channel >= BM_MSGFIFO_CHANNEL_NUM) {
+		pr_err("bm-sophon%d msgfifo bad core_id=%d channel=%u\n",
+			bmdi->dev_index, core_id, channel);
+		return;
+	}
+	sw_rp = bmdi->api_info[core_id][channel].sw_rp;
+	if (max_len == 0 || sw_rp >= max_len) {
+		pr_err("bm-sophon%d msgfifo sw_rp out of range, core_id=%d channel=%u sw_rp=%u max=%u\n",
+			bmdi->dev_index, core_id, channel, sw_rp, max_len);
+		bmdev_msgfifo_reset_core(bmdi, core_id, channel);
+		return;
+	}
+
+	next_rp = bmdev_msgfifo_add_pointer(bmdi, sw_rp, offsetof(bm_kapi_header_t, api_id) / sizeof(u32));
 	api_id = shmem_reg_read_enh(bmdi, next_rp, channel, core_id);
-	next_rp = bmdev_msgfifo_add_pointer(bmdi, bmdi->api_info[core_id][channel].sw_rp, offsetof(bm_kapi_header_t, api_size) / sizeof(u32));
+	next_rp = bmdev_msgfifo_add_pointer(bmdi, sw_rp, offsetof(bm_kapi_header_t, api_size) / sizeof(u32));
 	api_size = shmem_reg_read_enh(bmdi, next_rp, channel, core_id);
-	next_rp = bmdev_msgfifo_add_pointer(bmdi, bmdi->api_info[core_id][channel].sw_rp, offsetof(bm_kapi_header_t, duration) / sizeof(u32));
+	next_rp = bmdev_msgfifo_add_pointer(bmdi, sw_rp, offsetof(bm_kapi_header_t, duration) / sizeof(u32));
 	api_duration = shmem_reg_read_enh(bmdi, next_rp, channel, core_id);
-	next_rp = bmdev_msgfifo_add_pointer(bmdi, bmdi->api_info[core_id][channel].sw_rp, offsetof(bm_kapi_header_t, result) / sizeof(u32));
+	next_rp = bmdev_msgfifo_add_pointer(bmdi, sw_rp, offsetof(bm_kapi_header_t, result) / sizeof(u32));
 	api_result = shmem_reg_read_enh(bmdi, next_rp, channel, core_id);
+	if (api_size >= max_len) {
+		pr_err("bm-sophon%d msgfifo bad api_size=%u api_id=0x%x core_id=%d channel=%u sw_rp=%u\n",
+			bmdi->dev_index, api_size, api_id, core_id, channel, sw_rp);
+		bmdev_msgfifo_reset_core(bmdi, core_id, channel);
+		return;
+	}
 	if (api_id == 0x90000003) {
-		next_rp = bmdev_msgfifo_add_pointer(bmdi, bmdi->api_info[core_id][channel].sw_rp, sizeof(bm_kapi_header_t) / sizeof(u32) + 1);
+		next_rp = bmdev_msgfifo_add_pointer(bmdi, sw_rp, sizeof(bm_kapi_header_t) / sizeof(u32) + 1);
 		func_id = shmem_reg_read_enh(bmdi, next_rp, channel, core_id);
 	}
 #ifdef PCIE_MODE_ENABLE_CPU
 	if (channel == BM_MSGFIFO_CHANNEL_CPU)
-		next_rp = bmdev_msgfifo_add_pointer(bmdi, bmdi->api_info[core_id][channel].sw_rp, (sizeof(bm_kapi_header_t) + sizeof(bm_kapi_opt_header_t)) / sizeof(u32) + api_size);
+		step = (sizeof(bm_kapi_header_t) + sizeof(bm_kapi_opt_header_t)) / sizeof(u32) + api_size;
 	else
 #endif
-		next_rp = bmdev_msgfifo_add_pointer(bmdi, bmdi->api_info[core_id][channel].sw_rp, sizeof(bm_kapi_header_t) / sizeof(u32) + api_size);
+		step = sizeof(bm_kapi_header_t) / sizeof(u32) + api_size;
+	if (step >= max_len) {
+		pr_err("bm-sophon%d msgfifo bad api_size=%u api_id=0x%x core_id=%d channel=%u sw_rp=%u\n",
+			bmdi->dev_index, api_size, api_id, core_id, channel, sw_rp);
+		bmdev_msgfifo_reset_core(bmdi, core_id, channel);
+		return;
+	}
+	next_rp = bmdev_msgfifo_add_pointer(bmdi, sw_rp, step);
 	bmdi->api_info[core_id][channel].sw_rp = next_rp;
 	//todo, print a log for tmp;
 	if (api_result != 0) {
@@ -225,6 +255,7 @@ int bmdrv_software_init(struct bm_device_info *bmdi)
 
 	INIT_LIST_HEAD(&bmdi->handle_list);
 	spin_lock_init(&bmdi->handle_lock);
+	bmdi->exec_func.next_func_id = 22;
 	bmdrv_sw_register_init(bmdi);
 	mutex_init(&bmdi->clk_reset_mutex);
 	mutex_init(&bmdi->device_mutex);
@@ -288,6 +319,15 @@ void bmdrv_software_deinit(struct bm_device_info *bmdi)
 	u32 core = 0;
 	u32 core_num = bmdi->cinfo.tpu_core_num;
 
+	/* 84x6: mirror bmdrv_software_init() — only api_info[0][x] was
+	 * initialized (core_num forced to 1 there). Looping over the raw
+	 * tpu_core_num (=4) walks past api_info[BM_MAX_CORE_NUM=2][2] and
+	 * calls garbage pointers -> blr to 0x1090000000 (rmmod oops). */
+	if (bmdi->cinfo.chip_id == BM_CHIP_ID_84X6)
+		core_num = 1;
+	if (core_num > BM_MAX_CORE_NUM)
+		core_num = BM_MAX_CORE_NUM;
+
 	for (core = 0; core < core_num; core++) {
 		for (channel = 0; channel < BM_MSGFIFO_CHANNEL_NUM; channel++) {
 			if (bmdi->api_info[core][channel].bm_api_deinit)
@@ -333,11 +373,14 @@ int bmdrv_class_create(void)
 	ret = alloc_chrdev_region(&bm_devno_base, 0, MAX_CARD_NUMBER, BM_CDEV_NAME);
 	if (ret < 0) {
 		pr_err("bmdrv: register chrdev error\n");
+		class_unregister(&bmdev_class);
 		return ret;
 	}
 	ret = alloc_chrdev_region(&bm_ctl_devno_base, 0, 1, BMDEV_CTL_NAME);
 	if (ret < 0) {
 		pr_err("bmdrv: register ctl chrdev error\n");
+		unregister_chrdev_region(bm_devno_base, MAX_CARD_NUMBER);
+		class_unregister(&bmdev_class);
 		return ret;
 	}
 	return 0;

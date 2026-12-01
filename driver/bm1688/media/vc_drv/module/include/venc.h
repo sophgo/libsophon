@@ -6,6 +6,7 @@
 #include <linux/mutex.h>
 #include <linux/defines.h>
 #include <linux/comm_venc.h>
+#include "platform.h"
 #include "vbq.h"
 #include "enc_ctx.h"
 #include "jpeg_api.h"
@@ -71,6 +72,7 @@ typedef struct _venc_vb_ctx {
 
 #define DRV_DEF_VFPFS_STAT_TIME 2
 #define MAX_VENC_FRM_NUM 32
+#define MAX_VENC_CHN_TOTAL (VENC_MAX_CHN_NUM * MAX_NUM_SOPHON_SOC)
 
 typedef struct _venc_chn_vars {
     uint64_t u64TimeOfSendFrame;
@@ -156,8 +158,8 @@ typedef struct _DRV_VENC_MODPARAM_S {
 } drv_venc_param_mod_s;
 
 typedef struct _venc_context {
-    venc_chn_context * chn_handle[VENC_MAX_CHN_NUM];
-    unsigned int chn_status[VENC_MAX_CHN_NUM];
+    venc_chn_context * chn_handle[MAX_VENC_CHN_TOTAL];
+    unsigned int chn_status[MAX_VENC_CHN_TOTAL];
     drv_venc_param_mod_s ModParam;
 } venc_context;
 

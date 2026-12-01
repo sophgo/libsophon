@@ -77,55 +77,22 @@ struct shmpkt_launch_func {
 #define PROC_DUMP_TXPSYS "txpsys"
 #define PROC_SCALER_STATUS "scaler_info"
 #define PROC_SHM_PACKET "shmpacket"
+#define PROC_MBOX_INFO "mbox_info"
 
 #define SHMPACKET_CMD_BUF_SIZE 64
-static int shmpacket_offset = -1;
 
 #define MAX_HWQ_INDEX 8
-
-struct global_thread_info {
-    struct task_struct *thread;
-    bool running;
-    unsigned long wakeup_count;
-    struct bm_device_info *bmdi;
-};
-
-static struct global_thread_info global_test_thread;
-static DEFINE_MUTEX(thread_mutex);
-
-#define KERNEL_FIFO_RECORD_COUNT 64
-
-struct kernel_fifo_record {
-    u64 jiffies;
-    u32 seq;
-    u32 api_id;
-    u32 api_seq;
-    u8 hwq_idx;
-    u8 is_outbox;
-    u8 tsh_mode;
-    u8 reserved;
-    u32 packet_addr;
-    u32 group_num;
-    u32 block_num;
-    u32 group_idx;
-    u32 start_core_idx;
-    u32 send_core_num;
-    u32 phase;
-    u32 hwq_packet;
-    u64 outbox_packet;
-};
-
-static struct kernel_fifo_record kernel_fifo_ring[KERNEL_FIFO_RECORD_COUNT];
-static u32 kernel_fifo_head;
-static u32 kernel_fifo_total;
-static DEFINE_SPINLOCK(kernel_fifo_lock);
 
 extern int test_wakeup_consumer_thread(void *data);
 extern struct proc_dir_entry *bmdi_folder;
 
 #define SHM_MSG_RESERVE_SIZE 0x400000
 #define SHM_LOG_MEM_SIZE (0x200000)
-#define NUM_CORES 4
+
+static struct bm84x6_debug_ctx *debug_ctx(struct bm_device_info *bmdi)
+{
+	return bmdi ? bmdi->debug84x6 : NULL;
+}
 
 static uint32_t scaler_log_cap(void)
 {
@@ -152,47 +119,46 @@ void bmdev_set_scaler_log_low(struct bm_device_info *bmdi)
     base = bmdev_shmem_base_addr(bmdi);
     if (!base)
         return;
+#ifndef SOC_MODE
+    /* On the PCIe card the API shmem lives at 0x1080000000, but bmcpu maps
+     * its scaler_info where the vendor OpenSBI GP default points. Seed the
+     * scaler-info base so the C906 and the driver agree on where the
+     * per-core header lives. */
+    low = (u32)TPU_84X6_SCALER_INFO_BASE_ADDR;
+#else
     low = (u32)((u64)base + SHM_MSG_RESERVE_SIZE);
-    for (i = 0; i < bmdi->cinfo.tpu_core_num; i++)
+#endif
+    for (i = 0; i < bmdi->cinfo.tpu_core_num; i++) {
         gp_reg_write_idx(bmdi, GP_REG_84X6_FW_STATUS, low, i);
+        /* Flush the posted write: the C906 reads this register as soon as
+         * the scheduler FIFO is enabled, so the value must be visible
+         * before that. */
+        (void)gp_reg_read_idx(bmdi, GP_REG_84X6_FW_STATUS, i);
+    }
 }
 
-struct core_log_reader {
-    struct shared_scaler_info *buffer;
-    void __iomem *vaddr;
-    struct task_struct *thread;
-    bool active;
-    uint32_t last_read_idx;
-    uint32_t total_logs;
-    uint32_t dropped_logs;
-    char thread_name[16];
-    uint64_t last_timestamp;
-};
-
-static struct core_log_reader cores[NUM_CORES];
-static bool stop_all_threads = false;
-static uint32_t global_log_count = 0;
-
-static const char *tsh_get_proc_dir_name(const struct bm_device_info *bmdi)
+static const char *tsh_get_proc_dir_name(const struct bm_device_info *bmdi,
+					 char *buf, size_t len)
 {
-    static char name_buf[64];
     if (bmdi && bmdi->cinfo.device && bmdi->cinfo.device->of_node)
         return bmdi->cinfo.device->of_node->full_name;
     if (!bmdi)
         return PROC_DIR_DEFAULT;
-    snprintf(name_buf, sizeof(name_buf), "%s%d", PROC_DIR_DEFAULT,
-             bmdi->dev_index);
-    return name_buf;
+    snprintf(buf, len, "%s%d", PROC_DIR_DEFAULT, bmdi->dev_index);
+    return buf;
 }
 
-static int read_core_logs(struct core_log_reader *core, int core_id)
+static int read_core_logs(struct core_log_reader *core)
 {
     uint32_t write_idx, read_idx, buf_size;
+    struct bm84x6_debug_ctx *ctx;
     char *log_buf = NULL;
     int logs_read = 0;
+    int core_id = core->core_id;
 
     if (!core->buffer || !core->active)
         return 0;
+    ctx = debug_ctx(core->bmdi);
 
     write_idx = READ_ONCE(core->buffer->write_index);
     read_idx = READ_ONCE(core->buffer->read_index);
@@ -222,7 +188,8 @@ static int read_core_logs(struct core_log_reader *core, int core_id)
             if (*line) {
                 printk(KERN_INFO "scaler-%d: %s\n", core_id, line);
                 logs_read++;
-                global_log_count++;
+                if (ctx)
+                    ctx->global_log_count++;
             }
             line = next_line + 1;
         }
@@ -259,7 +226,8 @@ static int read_core_logs(struct core_log_reader *core, int core_id)
             if (*line) {
                 printk(KERN_INFO "scaler-%d: %s\n", core_id, line);
                 logs_read++;
-                global_log_count++;
+                if (ctx)
+                    ctx->global_log_count++;
             }
             line = next_line + 1;
         }
@@ -282,11 +250,10 @@ static int read_core_logs(struct core_log_reader *core, int core_id)
 
 static int core_log_thread(void *data)
 {
-    int core_id = (int)(long)data;
-    struct core_log_reader *core = &cores[core_id];
+    struct core_log_reader *core = data;
 
-    while (!kthread_should_stop() && !stop_all_threads) {
-        int logs_read = read_core_logs(core, core_id);
+    while (!kthread_should_stop()) {
+        int logs_read = read_core_logs(core);
 
         if (logs_read == 0) {
             msleep_interruptible(20);
@@ -300,20 +267,30 @@ static int core_log_thread(void *data)
 
 static int create_log_threads(struct bm_device_info *bmdi)
 {
+    struct bm84x6_debug_ctx *ctx = debug_ctx(bmdi);
     int i;
 
-    for (i = 0; i < bmdi->cinfo.tpu_core_num; i++) {
-        snprintf(cores[i].thread_name, sizeof(cores[i].thread_name),
-                 "c906_log_%d", i);
+    if (!ctx)
+        return -ENODEV;
+    for (i = 0; i < bmdi->cinfo.tpu_core_num && i < NUM_CORES; i++) {
+        struct core_log_reader *core = &ctx->cores[i];
 
-        cores[i].thread = kthread_run(core_log_thread,
-                                      (void *)(long)i, cores[i].thread_name);
-        if (IS_ERR(cores[i].thread)) {
+        core->bmdi = bmdi;
+        core->core_id = i;
+        snprintf(core->thread_name, sizeof(core->thread_name),
+                 "c906_log_%d_%d", bmdi->dev_index, i);
+
+        core->thread = kthread_run(core_log_thread, core,
+                                   core->thread_name);
+        if (IS_ERR(core->thread)) {
+            int ret = PTR_ERR(core->thread);
+
             printk(KERN_ERR "Failed to create thread for core %d\n", i);
-            return PTR_ERR(cores[i].thread);
+            core->thread = NULL;
+            return ret;
         }
 
-        cores[i].active = true;
+        core->active = true;
         printk(KERN_INFO "Created log thread for core %d\n", i);
     }
 
@@ -322,14 +299,21 @@ static int create_log_threads(struct bm_device_info *bmdi)
 
 static void stop_log_threads(struct bm_device_info *bmdi)
 {
+    struct bm84x6_debug_ctx *ctx = debug_ctx(bmdi);
     int i;
 
-    stop_all_threads = true;
-
-    for (i = 0; i < bmdi->cinfo.tpu_core_num; i++) {
-        if (cores[i].thread && cores[i].active) {
-            kthread_stop(cores[i].thread);
-            cores[i].active = false;
+    if (!ctx)
+        return;
+    /* kthread_stop() raises KTHREAD_SHOULD_STOP and waits for the thread.
+     * Do not let every thread leave its loop on its own first: kthread_stop()
+     * would then touch a freed task_struct (refcount_t use-after-free
+     * warnings in rmmod). Stop each thread through kthread_stop() directly.
+     */
+    for (i = 0; i < bmdi->cinfo.tpu_core_num && i < NUM_CORES; i++) {
+        if (ctx->cores[i].thread && ctx->cores[i].active) {
+            kthread_stop(ctx->cores[i].thread);
+            ctx->cores[i].thread = NULL;
+            ctx->cores[i].active = false;
             printk(KERN_INFO "Stopped log thread for core %d\n", i);
         }
     }
@@ -340,69 +324,77 @@ static int proc_stats_show(struct seq_file *m, void *v)
     int i;
     char version_buf[SHM_VERSION_BUFFER_SIZE];
     struct bm_device_info *bmdi = m->private;
+    struct bm84x6_debug_ctx *ctx;
 
     if (!bmdi) {
         seq_printf(m, "Device info not available\n");
         return 0;
     }
+    ctx = debug_ctx(bmdi);
+    if (!ctx) {
+        seq_printf(m, "Debug context not available\n");
+        return 0;
+    }
 
     seq_printf(m, "Scaler Driver Statistics\n");
     seq_printf(m, "================================\n");
-    seq_printf(m, "Total logs received: %u\n", global_log_count);
+    seq_printf(m, "Total logs received: %u\n", ctx->global_log_count);
     seq_printf(m, "\n");
 
-    for (i = 0; i < bmdi->cinfo.tpu_core_num; i++) {
+    for (i = 0; i < bmdi->cinfo.tpu_core_num && i < NUM_CORES; i++) {
+        struct core_log_reader *core = &ctx->cores[i];
+
         seq_printf(m, "Core %d:\n", i);
         seq_printf(m, "  Status: %s\n",
-                   cores[i].active ? "Active" : "Inactive");
-        seq_printf(m, "  Logs processed: %u\n", cores[i].total_logs);
-        seq_printf(m, "  Logs dropped: %u\n", cores[i].dropped_logs);
-        seq_printf(m, "  Last timestamp: %llu ms\n", cores[i].last_timestamp);
+                   core->active ? "Active" : "Inactive");
+        seq_printf(m, "  Logs processed: %u\n", core->total_logs);
+        seq_printf(m, "  Logs dropped: %u\n", core->dropped_logs);
+        seq_printf(m, "  Last timestamp: %llu ms\n", core->last_timestamp);
 
-        if (cores[i].buffer) {
-            memcpy_fromio(version_buf, cores[i].buffer->version_buffer,
+        if (core->buffer) {
+            memcpy_fromio(version_buf, core->buffer->version_buffer,
                           SHM_VERSION_BUFFER_SIZE - 1);
             version_buf[SHM_VERSION_BUFFER_SIZE - 1] = '\0';
             seq_printf(m, "  Firmware: %s\n", version_buf);
             seq_printf(m, "  recvmsg_cnt: %u\n",
-                       READ_ONCE(cores[i].buffer->recvmsg_cnt));
+                       READ_ONCE(core->buffer->recvmsg_cnt));
             seq_printf(m, "  procmsg_cnt: %u\n",
-                       READ_ONCE(cores[i].buffer->procmsg_cnt));
+                       READ_ONCE(core->buffer->procmsg_cnt));
             seq_printf(m, "  running_flag: %x\n",
-                       READ_ONCE(cores[i].buffer->running_flag));
+                       READ_ONCE(core->buffer->running_flag));
             seq_printf(m, "  using_flag: %x\n",
-                       READ_ONCE(cores[i].buffer->using_flag));
+                       READ_ONCE(core->buffer->using_flag));
             seq_printf(m, "  debug_run_cnt: %u\n",
-                       READ_ONCE(cores[i].buffer->debug_run_cnt));
+                       READ_ONCE(core->buffer->debug_run_cnt));
             seq_printf(m, "  cur_api_id: 0x%x\n",
-                       READ_ONCE(cores[i].buffer->cur_api_id));
+                       READ_ONCE(core->buffer->cur_api_id));
             seq_printf(m, "  cur_packet_addr: %u\n",
-                       READ_ONCE(cores[i].buffer->cur_packet_addr));
+                       READ_ONCE(core->buffer->cur_packet_addr));
             seq_printf(m, "  cur_group_idx: %u, cur_start_core_idx: %u\n",
-                       READ_ONCE(cores[i].buffer->cur_group_idx),
-                       READ_ONCE(cores[i].buffer->cur_start_core_idx));
+                       READ_ONCE(core->buffer->cur_group_idx),
+                       READ_ONCE(core->buffer->cur_start_core_idx));
             seq_printf(m, "  cur_group_num: %u, cur_block_num: %u\n",
-                       READ_ONCE(cores[i].buffer->cur_group_num),
-                       READ_ONCE(cores[i].buffer->cur_block_num));
+                       READ_ONCE(core->buffer->cur_group_num),
+                       READ_ONCE(core->buffer->cur_block_num));
             seq_printf(m, "  cur_api_result: %d\n",
-                       (int32_t) READ_ONCE(cores[i].buffer->cur_api_result));
-            uint32_t log_enable = READ_ONCE(cores[i].buffer->log_enable);
-            uint32_t write_idx = READ_ONCE(cores[i].buffer->write_index);
-            uint32_t read_idx = READ_ONCE(cores[i].buffer->read_index);
+                       (int32_t) READ_ONCE(core->buffer->cur_api_result));
+            uint32_t log_enable = READ_ONCE(core->buffer->log_enable);
+            uint32_t write_idx = READ_ONCE(core->buffer->write_index);
+            uint32_t read_idx = READ_ONCE(core->buffer->read_index);
             uint32_t buffer_used = 0;
 
             if (write_idx >= read_idx) {
                 buffer_used = write_idx - read_idx;
             } else {
-                buffer_used = cores[i].buffer->buffer_size -
+                buffer_used = core->buffer->buffer_size -
                     (read_idx - write_idx);
             }
 
             uint32_t buffer_percent = (buffer_used * 100) /
-                cores[i].buffer->buffer_size;
+                core->buffer->buffer_size;
             seq_printf(m, "  log enable: %u\n", log_enable);
             seq_printf(m, "  Buffer usage: %u/%u (%u%%)\n",
-                       buffer_used, cores[i].buffer->buffer_size,
+                       buffer_used, core->buffer->buffer_size,
                        buffer_percent);
         }
         seq_printf(m, "\n");
@@ -416,6 +408,26 @@ static int proc_stats_open(struct inode *inode, struct file *file)
     return single_open(file, proc_stats_show, PDE_DATA(inode));
 }
 
+static int mbox_info_show(struct seq_file *m, void *v)
+{
+    struct bm_device_info *bmdi = m->private;
+
+    bmdev_mbox_show(m, bmdi);
+    return 0;
+}
+
+static int mbox_info_open(struct inode *inode, struct file *file)
+{
+    return single_open(file, mbox_info_show, PDE_DATA(inode));
+}
+
+static const struct BM_PROC_FILE_OPS mbox_info_fops = {
+    BM_PROC_OPEN = mbox_info_open,
+    BM_PROC_READ = seq_read,
+    BM_PROC_LLSEEK = seq_lseek,
+    BM_PROC_RELEASE = single_release,
+};
+
 static const struct BM_PROC_FILE_OPS proc_stats_fops = {
     BM_PROC_OPEN = proc_stats_open,
     BM_PROC_READ = seq_read,
@@ -425,19 +437,27 @@ static const struct BM_PROC_FILE_OPS proc_stats_fops = {
 
 int bmdev_scaler_log_init(struct bm_device_info *bmdi)
 {
+    struct bm84x6_debug_ctx *ctx;
     int i, ret = 0;
 
 #ifndef SOC_MODE
-    pr_info("Multi-Core Log Driver skipped on PCIe mode\n");
+    /* Multi-core scaler log is a platform (SoC) feature; on PCIe only the
+     * shared mailbox transport is started. */
+    bmdev_mbox_start(bmdi);
     return 0;
 #endif
 
     printk(KERN_INFO "Multi-Core Log Driver Initializing...\n");
 
-    memset(cores, 0, sizeof(cores));
+    ctx = debug_ctx(bmdi);
+    if (!ctx) {
+        printk(KERN_ERR "Debug context missing, cannot init scaler log\n");
+        return -ENODEV;
+    }
 
-    for (i = 0; i < bmdi->cinfo.tpu_core_num; i++) {
+    for (i = 0; i < bmdi->cinfo.tpu_core_num && i < NUM_CORES; i++) {
         uint64_t addr = scaler_log_phys(bmdi, i);
+        struct core_log_reader *core = &ctx->cores[i];
 
         if (!addr) {
             printk(KERN_ERR "Core %d: scaler log phys addr unavailable\n", i);
@@ -445,38 +465,38 @@ int bmdev_scaler_log_init(struct bm_device_info *bmdi)
             goto error_cleanup;
         }
 
-        cores[i].vaddr = ioremap(addr, SHM_LOG_MEM_SIZE);
-        if (!cores[i].vaddr) {
+        core->vaddr = ioremap(addr, SHM_LOG_MEM_SIZE);
+        if (!core->vaddr) {
             printk(KERN_ERR "Failed to ioremap for core %d at 0x%llx\n",
                    i, addr);
             ret = -ENOMEM;
             goto error_cleanup;
         }
 
-        cores[i].buffer = (struct shared_scaler_info *)cores[i].vaddr;
-        cores[i].last_read_idx = 0;
-        cores[i].total_logs = 0;
-        cores[i].dropped_logs = 0;
-        cores[i].last_timestamp = 0;
+        core->buffer = (struct shared_scaler_info *)core->vaddr;
+        core->last_read_idx = 0;
+        core->total_logs = 0;
+        core->dropped_logs = 0;
+        core->last_timestamp = 0;
         {
-            uint32_t buf_size = READ_ONCE(cores[i].buffer->buffer_size);
-            uint32_t write_idx = READ_ONCE(cores[i].buffer->write_index);
-            uint32_t read_idx = READ_ONCE(cores[i].buffer->read_index);
+            uint32_t buf_size = READ_ONCE(core->buffer->buffer_size);
+            uint32_t write_idx = READ_ONCE(core->buffer->write_index);
+            uint32_t read_idx = READ_ONCE(core->buffer->read_index);
             uint32_t log_cap = scaler_log_cap();
 
             if (buf_size == 0 || buf_size > log_cap) {
-                WRITE_ONCE(cores[i].buffer->read_index, 0);
-                WRITE_ONCE(cores[i].buffer->write_index, 0);
-                WRITE_ONCE(cores[i].buffer->buffer_size, log_cap);
+                WRITE_ONCE(core->buffer->read_index, 0);
+                WRITE_ONCE(core->buffer->write_index, 0);
+                WRITE_ONCE(core->buffer->buffer_size, log_cap);
             } else if (write_idx >= buf_size || read_idx >= buf_size) {
-                WRITE_ONCE(cores[i].buffer->read_index, 0);
-                WRITE_ONCE(cores[i].buffer->write_index, 0);
+                WRITE_ONCE(core->buffer->read_index, 0);
+                WRITE_ONCE(core->buffer->write_index, 0);
             }
         }
 
         printk(KERN_INFO "Core %d: mapped at 0x%llx -> %p, buffer_size=%u\n",
-               i, addr, cores[i].buffer,
-               READ_ONCE(cores[i].buffer->buffer_size));
+               i, addr, core->buffer,
+               READ_ONCE(core->buffer->buffer_size));
     }
 
     wmb();
@@ -500,11 +520,12 @@ int bmdev_scaler_log_init(struct bm_device_info *bmdi)
     return 0;
 
   error_cleanup:
-    for (i = 0; i < bmdi->cinfo.tpu_core_num; i++) {
-        if (cores[i].vaddr) {
-            iounmap(cores[i].vaddr);
-            cores[i].vaddr = NULL;
-            cores[i].buffer = NULL;
+    stop_log_threads(bmdi);
+    for (i = 0; i < bmdi->cinfo.tpu_core_num && i < NUM_CORES; i++) {
+        if (ctx->cores[i].vaddr) {
+            iounmap(ctx->cores[i].vaddr);
+            ctx->cores[i].vaddr = NULL;
+            ctx->cores[i].buffer = NULL;
         }
     }
     return ret;
@@ -512,39 +533,140 @@ int bmdev_scaler_log_init(struct bm_device_info *bmdi)
 
 void bmdev_scaler_log_deinit(struct bm_device_info *bmdi)
 {
+    struct bm84x6_debug_ctx *ctx;
     int i;
+
+#ifndef SOC_MODE
+    /* Mirror bmdev_scaler_log_init(): PCIe has no scaler log threads or
+     * mappings, only the per-device mailbox transport to tear down. */
+    bmdev_mbox_stop(bmdi);
+    return;
+#endif
 
     printk(KERN_INFO "Multi-Core Log Driver Exiting...\n");
 
     /* scaler proc file is reclaimed when bmdev_test_proc_exit removes
      * the per-chip proc directory tree — no separate remove_proc_entry here */
 
-    bmdev_mbox_stop();
+    bmdev_mbox_stop(bmdi);
+
+    ctx = debug_ctx(bmdi);
+    if (!ctx)
+        return;
+
     stop_log_threads(bmdi);
 
-    for (i = 0; i < bmdi->cinfo.tpu_core_num; i++) {
-        if (cores[i].vaddr) {
-            iounmap(cores[i].vaddr);
+    for (i = 0; i < bmdi->cinfo.tpu_core_num && i < NUM_CORES; i++) {
+        if (ctx->cores[i].vaddr) {
+            iounmap(ctx->cores[i].vaddr);
+            ctx->cores[i].vaddr = NULL;
+            ctx->cores[i].buffer = NULL;
         }
     }
 
     printk(KERN_INFO "Multi-Core Log Driver Exited\n");
 }
 
-struct shared_scaler_info *bmdev_scaler_info(int core_id)
+struct shared_scaler_info *bmdev_scaler_info(struct bm_device_info *bmdi,
+					     int core_id)
 {
-	if (core_id < 0 || core_id >= NUM_CORES)
+	struct bm84x6_debug_ctx *ctx = debug_ctx(bmdi);
+
+	if (!ctx || core_id < 0 || core_id >= NUM_CORES)
 		return NULL;
-	return cores[core_id].buffer;
+	return ctx->cores[core_id].buffer;
 }
 
-u32 bmdev_get_scaler_using_flag(int core_id)
+/* Per-device lookup of the shared mailbox/scaler header.
+ *
+ * On the platform bus the per-chip ioremapped buffers (ctx->cores[]) are the
+ * source; on PCIe the headers live in endpoint DDR at
+ * TPU_84X6_SCALER_INFO_BASE_ADDR + core * SHM_LOG_MEM_SIZE and are reached
+ * through the BAR1 part-table windows (bar1_part_info[12..15]), so resolve
+ * them with the shared BAR lookup instead of an ioremap.
+ */
+struct shared_scaler_info *bmdev_scaler_info_for(struct bm_device_info *bmdi,
+						 int core_id)
 {
-	if (core_id < 0 || core_id >= NUM_CORES)
+	if (!bmdi || core_id < 0 || core_id >= NUM_CORES)
+		return NULL;
+#ifdef SOC_MODE
+	return bmdev_scaler_info(bmdi, core_id);
+#else
+	u64 addr;
+	void __iomem *bar_vaddr = NULL;
+	u32 offset = 0;
+
+	if (!bmdev_shmem_vaddr(bmdi))
+		return NULL;
+	addr = (u64)TPU_84X6_SCALER_INFO_BASE_ADDR +
+	       (u64)core_id * SHM_LOG_MEM_SIZE;
+	if (!addr)
+		return NULL;
+	bm_get_bar_offset(&bmdi->cinfo.bar_info, addr, &bar_vaddr, &offset);
+	if (!bar_vaddr)
+		return NULL;
+	return (struct shared_scaler_info *)((char *)bar_vaddr + offset);
+#endif
+}
+
+/* Reset the per-core C906 mailbox handshake and queue state.  Used in two
+ * places, both before the firmware can touch the header: in the PCIe probe
+ * right before bm84x6_tpufifo_enable() releases the app (the app is still
+ * spinning on the scheduler FIFO), and right before each core is released
+ * from reset in bm84x6_start_c906().
+ *
+ * Firmware reference: app/bmcpu/bmcpu.c:148 waits for
+ * TXPSYS0_TPU_SCH_FIFO_REG bit 0, then init_shared_memory()
+ * (app/cv84x6_drv/cv84x6_drv.c:240) clears running_flag and the mbox
+ * fields, and bmcpu.c:154 sets running_flag = 0xAA550001 as the ready flag.
+ * The BAR1 scaler windows are already mapped and endpoint DDR is
+ * initialized at both call sites. */
+void bm84x6_scaler_info_reset_mbox(struct bm_device_info *bmdi, int core_id)
+{
+#ifndef SOC_MODE
+	struct shared_scaler_info *b;
+	void __iomem *bar_vaddr = NULL;
+	u64 addr;
+	u32 offset = 0;
+	int slot;
+
+	if (!bmdi || core_id < 0 || core_id >= NUM_CORES)
+		return;
+	/* bmdev_scaler_info_for() is not usable from bm84x6_start_c906():
+	 * it requires the shmem region, which is initialized later in the
+	 * probe, so resolve the BAR1 part window directly. */
+	addr = (u64)TPU_84X6_SCALER_INFO_BASE_ADDR +
+	       (u64)core_id * SHM_LOG_MEM_SIZE;
+	bm_get_bar_offset(&bmdi->cinfo.bar_info, addr, &bar_vaddr, &offset);
+	if (!bar_vaddr)
+		return;
+	b = (struct shared_scaler_info *)((char *)bar_vaddr + offset);
+	WRITE_ONCE(b->running_flag, 0);
+	WRITE_ONCE(b->mbox_seq, 0);
+	WRITE_ONCE(b->mbox_ack, 0);
+	WRITE_ONCE(b->mbox_info, 0);
+	for (slot = 0; slot < MBOX_DEPTH; slot++)
+		WRITE_ONCE(b->mbox_slot[slot], 0);
+	wmb();
+	/* Read back so the posted write reaches the endpoint before the app
+	 * is released. */
+	(void)READ_ONCE(b->running_flag);
+#else
+	(void)bmdi;
+	(void)core_id;
+#endif
+}
+
+u32 bmdev_get_scaler_using_flag(struct bm_device_info *bmdi, int core_id)
+{
+	struct bm84x6_debug_ctx *ctx = debug_ctx(bmdi);
+
+	if (!ctx || core_id < 0 || core_id >= NUM_CORES)
 		return 0;
-	if (!cores[core_id].buffer)
+	if (!ctx->cores[core_id].buffer)
 		return 0;
-	return READ_ONCE(cores[core_id].buffer->using_flag);
+	return READ_ONCE(ctx->cores[core_id].buffer->using_flag);
 }
 
 static int dump_tscalar_pc(struct seq_file *m, int argc, char **argv)
@@ -759,13 +881,14 @@ static int dump_tpusys_reg(struct seq_file *m, int argc, char **argv)
 static int dump_txpsys_show(struct seq_file *m, void *v)
 {
     struct bm_device_info *bmdi = m->private;
+    char name_buf[64];
     const char *name;
 
     if (!bmdi) {
         seq_printf(m, "Device info not available\n");
         return 0;
     }
-    name = tsh_get_proc_dir_name(bmdi);
+    name = tsh_get_proc_dir_name(bmdi, name_buf, sizeof(name_buf));
 
     seq_printf(m, "=== Data Dump Commands ===\n");
     seq_printf(m, "Usage: echo <command> > /proc/%s/%s\n",
@@ -879,27 +1002,31 @@ static ssize_t dump_txpsys_write(struct file *file, const char __user * buffer,
 }
 
 
-static int stop_global_test(void)
+static int stop_global_test(struct bm_device_info *bmdi)
 {
+    struct bm84x6_debug_ctx *ctx = debug_ctx(bmdi);
     int ret = 0;
 
-    mutex_lock(&thread_mutex);
+    if (!ctx)
+        return -ENODEV;
 
-    if (!global_test_thread.running || !global_test_thread.thread) {
-        mutex_unlock(&thread_mutex);
+    mutex_lock(&ctx->thread_mutex);
+
+    if (!ctx->test_thread.running || !ctx->test_thread.thread) {
+        mutex_unlock(&ctx->thread_mutex);
         pr_info("Global test thread is not running\n");
         return 0;
     }
 
-    global_test_thread.running = false;
-    mutex_unlock(&thread_mutex);
+    ctx->test_thread.running = false;
+    mutex_unlock(&ctx->thread_mutex);
 
-    ret = kthread_stop(global_test_thread.thread);
+    ret = kthread_stop(ctx->test_thread.thread);
 
-    mutex_lock(&thread_mutex);
-    global_test_thread.thread = NULL;
-    global_test_thread.bmdi = NULL;
-    mutex_unlock(&thread_mutex);
+    mutex_lock(&ctx->thread_mutex);
+    ctx->test_thread.thread = NULL;
+    ctx->test_thread.bmdi = NULL;
+    mutex_unlock(&ctx->thread_mutex);
 
     pr_info("Global test thread stopped\n");
     return ret;
@@ -907,39 +1034,43 @@ static int stop_global_test(void)
 
 static int start_global_test(struct bm_device_info *bmdi)
 {
+    struct bm84x6_debug_ctx *ctx = debug_ctx(bmdi);
     int ret = 0;
 
     if (!bmdi) {
         pr_err("Invalid device pointer passed to start_global_test\n");
         return -EINVAL;
     }
+    if (!ctx)
+        return -ENODEV;
 
-    mutex_lock(&thread_mutex);
+    mutex_lock(&ctx->thread_mutex);
 
-    if (global_test_thread.running) {
-        mutex_unlock(&thread_mutex);
+    if (ctx->test_thread.running) {
+        mutex_unlock(&ctx->thread_mutex);
         pr_info("Global test thread is already running\n");
         return 0;
     }
 
-    global_test_thread.thread = kthread_create(test_wakeup_consumer_thread,
-                                               bmdi, "bmdev_global_wakeup");
+    ctx->test_thread.thread = kthread_create(test_wakeup_consumer_thread,
+                                             bmdi, "bmdev_wakeup_%d",
+                                             bmdi->dev_index);
 
-    if (IS_ERR(global_test_thread.thread)) {
-        ret = PTR_ERR(global_test_thread.thread);
-        global_test_thread.thread = NULL;
-        mutex_unlock(&thread_mutex);
+    if (IS_ERR(ctx->test_thread.thread)) {
+        ret = PTR_ERR(ctx->test_thread.thread);
+        ctx->test_thread.thread = NULL;
+        mutex_unlock(&ctx->thread_mutex);
         pr_err("Failed to create global test thread: %d\n", ret);
         return ret;
     }
 
-    global_test_thread.running = true;
-    global_test_thread.wakeup_count++;
-    global_test_thread.bmdi = bmdi;
-    mutex_unlock(&thread_mutex);
+    ctx->test_thread.running = true;
+    ctx->test_thread.wakeup_count++;
+    ctx->test_thread.bmdi = bmdi;
+    mutex_unlock(&ctx->thread_mutex);
 
-    wake_up_process(global_test_thread.thread);
-    pr_info("Global test thread started for device %p\n", bmdi);
+    wake_up_process(ctx->test_thread.thread);
+    pr_info("Global test thread started for bm-sophon%d\n", bmdi->dev_index);
     return 0;
 }
 
@@ -961,6 +1092,8 @@ static const char *kernel_fifo_api_name(u32 api_id)
     }
 }
 
+#define KERNEL_FIFO_MODE_MBOX 0x80
+
 static const char *kernel_fifo_mode_name(u8 mode)
 {
     switch (mode) {
@@ -970,6 +1103,8 @@ static const char *kernel_fifo_mode_name(u8 mode)
         return "ASYNC";
     case TSH_BYPASS_MODE:
         return "BYPASS";
+    case KERNEL_FIFO_MODE_MBOX:
+        return "MBOX";
     default:
         return "UNKNOWN";
     }
@@ -979,6 +1114,7 @@ void bmdev_kernel_fifo_record(struct bm_device_info *bmdi, u32 api_id, u32 api_s
                               int hwq_idx, u32 hwq_packet, u64 outbox_packet,
                               bool is_outbox)
 {
+    struct bm84x6_debug_ctx *ctx;
     struct kernel_fifo_record *rec;
     union tsh_hwq_packet hp;
     union tsh_outbox_packet op;
@@ -986,19 +1122,27 @@ void bmdev_kernel_fifo_record(struct bm_device_info *bmdi, u32 api_id, u32 api_s
 
     if (!bmdi || bmdi->cinfo.chip_id != BM_CHIP_ID_84X6)
         return;
+    ctx = debug_ctx(bmdi);
+    if (!ctx)
+        return;
 
-    spin_lock_irqsave(&kernel_fifo_lock, flags);
-    rec = &kernel_fifo_ring[kernel_fifo_head % KERNEL_FIFO_RECORD_COUNT];
-    kernel_fifo_head++;
-    kernel_fifo_total++;
+    spin_lock_irqsave(&ctx->fifo_lock, flags);
+    rec = &ctx->fifo_ring[ctx->fifo_head % KERNEL_FIFO_RECORD_COUNT];
+    ctx->fifo_head++;
+    ctx->fifo_total++;
 
     rec->jiffies = jiffies;
-    rec->seq = kernel_fifo_total;
+    rec->seq = ctx->fifo_total;
     rec->api_id = api_id;
     rec->api_seq = api_seq;
     rec->hwq_idx = (u8) hwq_idx;
     rec->is_outbox = is_outbox ? 1 : 0;
+#ifndef SOC_MODE
+    /* The TSH block is unreachable on PCIe and must not be read there. */
+    rec->tsh_mode = KERNEL_FIFO_MODE_MBOX;
+#else
     rec->tsh_mode = (u8) tsh_getmode(bmdi);
+#endif
     rec->reserved = 0;
 
     if (is_outbox) {
@@ -1024,7 +1168,7 @@ void bmdev_kernel_fifo_record(struct bm_device_info *bmdi, u32 api_id, u32 api_s
         rec->hwq_packet = hwq_packet;
         rec->outbox_packet = 0;
     }
-    spin_unlock_irqrestore(&kernel_fifo_lock, flags);
+    spin_unlock_irqrestore(&ctx->fifo_lock, flags);
 }
 
 static int kernel_fifo_show(struct seq_file *m, void *v)
@@ -1032,14 +1176,21 @@ static int kernel_fifo_show(struct seq_file *m, void *v)
     u32 slots[KERNEL_FIFO_RECORD_COUNT];
     u32 total, head, count, i;
     unsigned long flags;
+    struct bm_device_info *bmdi = m->private;
+    struct bm84x6_debug_ctx *ctx = debug_ctx(bmdi);
 
-    spin_lock_irqsave(&kernel_fifo_lock, flags);
-    total = kernel_fifo_total;
-    head = kernel_fifo_head;
+    if (!ctx) {
+        seq_printf(m, "Debug context not available\n");
+        return 0;
+    }
+
+    spin_lock_irqsave(&ctx->fifo_lock, flags);
+    total = ctx->fifo_total;
+    head = ctx->fifo_head;
     count = min_t(u32, total, KERNEL_FIFO_RECORD_COUNT);
     for (i = 0; i < count; i++)
         slots[i] = (head - count + i) % KERNEL_FIFO_RECORD_COUNT;
-    spin_unlock_irqrestore(&kernel_fifo_lock, flags);
+    spin_unlock_irqrestore(&ctx->fifo_lock, flags);
 
     seq_printf(m, "=== kernel fifo history ===\n");
     seq_printf(m, "total=%u showing=%u capacity=%u\n\n",
@@ -1048,9 +1199,9 @@ static int kernel_fifo_show(struct seq_file *m, void *v)
     for (i = 0; i < count; i++) {
         struct kernel_fifo_record rec;
 
-        spin_lock_irqsave(&kernel_fifo_lock, flags);
-        rec = kernel_fifo_ring[slots[i]];
-        spin_unlock_irqrestore(&kernel_fifo_lock, flags);
+        spin_lock_irqsave(&ctx->fifo_lock, flags);
+        rec = ctx->fifo_ring[slots[i]];
+        spin_unlock_irqrestore(&ctx->fifo_lock, flags);
 
         seq_printf(m, "[%03u] seq=%u age=%ums api=0x%x(%s) api_seq=%u mode=%s hwq=%u\n",
                    i, rec.seq, jiffies_to_msecs(jiffies - rec.jiffies),
@@ -1140,16 +1291,23 @@ static int wakeup_control_show(struct seq_file *m, void *v)
     bool running;
     unsigned long wakeup_count;
     struct bm_device_info *bmdi = m->private;
+    struct bm84x6_debug_ctx *ctx = debug_ctx(bmdi);
+    char name_buf[64];
 
-    mutex_lock(&thread_mutex);
-    running = global_test_thread.running;
-    wakeup_count = global_test_thread.wakeup_count;
-    mutex_unlock(&thread_mutex);
+    if (!ctx) {
+        seq_printf(m, "Debug context not available\n");
+        return 0;
+    }
+
+    mutex_lock(&ctx->thread_mutex);
+    running = ctx->test_thread.running;
+    wakeup_count = ctx->test_thread.wakeup_count;
+    mutex_unlock(&ctx->thread_mutex);
 
     seq_printf(m, "=== Global Test Thread Status ===\n");
     seq_printf(m, "Status: %s\n", running ? "RUNNING" : "STOPPED");
     seq_printf(m, "Wakeup Count: %lu\n", wakeup_count);
-    seq_printf(m, "Device Pointer: %p\n", global_test_thread.bmdi);
+    seq_printf(m, "Device Pointer: %p\n", ctx->test_thread.bmdi);
     seq_printf(m, "\n");
 
     seq_printf(m, "HWQ Index | Free Slots\n");
@@ -1165,11 +1323,12 @@ static int wakeup_control_show(struct seq_file *m, void *v)
         }
     }
 
+    tsh_get_proc_dir_name(bmdi, name_buf, sizeof(name_buf));
     seq_printf(m, "\nUsage examples:\n");
     seq_printf(m, "echo start > /proc/%s/%s  # Start global test\n",
-               tsh_get_proc_dir_name(bmdi), PROC_WAKEUP_CONTROL);
+               name_buf, PROC_WAKEUP_CONTROL);
     seq_printf(m, "echo stop  > /proc/%s/%s  # Stop global test\n",
-               tsh_get_proc_dir_name(bmdi), PROC_WAKEUP_CONTROL);
+               name_buf, PROC_WAKEUP_CONTROL);
 
     return 0;
 }
@@ -1186,19 +1345,25 @@ static const struct BM_PROC_FILE_OPS dump_txpsys_fops = {
 static int shmpacket_show(struct seq_file *m, void *v)
 {
     struct bm_device_info *bmdi = m->private;
+    struct bm84x6_debug_ctx *ctx = debug_ctx(bmdi);
+    char name_buf[64];
 
-    if (shmpacket_offset < 0) {
+    if (!ctx)
+        return 0;
+    tsh_get_proc_dir_name(bmdi, name_buf, sizeof(name_buf));
+
+    if (ctx->shmpacket_offset < 0) {
         seq_printf(m, "=== SHM Packet Dump ===\n");
         seq_printf(m, "Usage: echo <packet_addr> > /proc/%s/%s\n",
-                   tsh_get_proc_dir_name(bmdi), PROC_SHM_PACKET);
+                   name_buf, PROC_SHM_PACKET);
         seq_printf(m, "Then:  cat /proc/%s/%s\n",
-                   tsh_get_proc_dir_name(bmdi), PROC_SHM_PACKET);
+                   name_buf, PROC_SHM_PACKET);
         seq_printf(m,
                    "\nExample: echo 0 > /proc/%s/%s  (packet_addr can be 0)\n",
-                   tsh_get_proc_dir_name(bmdi), PROC_SHM_PACKET);
+                   name_buf, PROC_SHM_PACKET);
         return 0;
     }
-    return dump_shmpacket(m, (u32) shmpacket_offset);
+    return dump_shmpacket(m, (u32) ctx->shmpacket_offset);
 }
 
 static int shmpacket_open(struct inode *inode, struct file *file)
@@ -1210,10 +1375,14 @@ static ssize_t shmpacket_write(struct file *file, const char __user * buffer,
                                size_t count, loff_t * ppos)
 {
     char buf[SHMPACKET_CMD_BUF_SIZE];
+    struct bm_device_info *bmdi = PDE_DATA(file_inode(file));
+    struct bm84x6_debug_ctx *ctx = debug_ctx(bmdi);
     char *p;
     u32 addr;
     int ret;
 
+    if (!ctx)
+        return -ENODEV;
     if (count >= SHMPACKET_CMD_BUF_SIZE)
         return -EINVAL;
     if (copy_from_user(buf, buffer, count))
@@ -1223,22 +1392,25 @@ static ssize_t shmpacket_write(struct file *file, const char __user * buffer,
     if (count > 0 && buf[count - 1] == '\n')
         buf[count - 1] = '\0';
     if (*p == '\0') {
-        shmpacket_offset = -1;
+        ctx->shmpacket_offset = -1;
         return count;
     }
     ret = kstrtou32(p, 16, &addr);
     if (ret != 0) {
-        shmpacket_offset = -1;
+        ctx->shmpacket_offset = -1;
         return -EINVAL;
     }
-    shmpacket_offset = (int)addr;
+    ctx->shmpacket_offset = (int)addr;
     return count;
 }
 
 static int shmpacket_release(struct inode *inode, struct file *file)
 {
-    if (file->f_mode & FMODE_READ)
-        shmpacket_offset = -1;
+    struct bm_device_info *bmdi = PDE_DATA(file_inode(file));
+    struct bm84x6_debug_ctx *ctx = debug_ctx(bmdi);
+
+    if (ctx && (file->f_mode & FMODE_READ))
+        ctx->shmpacket_offset = -1;
     return single_release(inode, file);
 }
 
@@ -1303,7 +1475,7 @@ static ssize_t wakeup_control_write(struct file *file,
             return ret;
         }
     } else if (strcmp(cmd, "stop") == 0) {
-        ret = stop_global_test();
+        ret = stop_global_test(bmdi);
         if (ret) {
             pr_err("Failed to stop global test: %d\n", ret);
             return ret;
@@ -1330,13 +1502,23 @@ int bmdev_test_proc_init(struct bm_device_info *bmdi)
 {
     char dir_name[64];
     const char *display_name;
+    struct bm84x6_debug_ctx *ctx;
 
-    memset(&global_test_thread, 0, sizeof(global_test_thread));
-    global_test_thread.running = false;
-    global_test_thread.thread = NULL;
-    global_test_thread.bmdi = NULL;
+    if (!bmdi)
+        return -EINVAL;
 
-    mutex_init(&thread_mutex);
+    ctx = debug_ctx(bmdi);
+    if (!ctx) {
+        ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+        if (!ctx) {
+            pr_err("Failed to allocate 84x6 debug context\n");
+            return -ENOMEM;
+        }
+        mutex_init(&ctx->thread_mutex);
+        spin_lock_init(&ctx->fifo_lock);
+        ctx->shmpacket_offset = -1;
+        bmdi->debug84x6 = ctx;
+    }
 
     /* resolve the display name for help messages */
     if (bmdi && bmdi->cinfo.device && bmdi->cinfo.device->of_node)
@@ -1411,6 +1593,15 @@ int bmdev_test_proc_init(struct bm_device_info *bmdi)
         return -ENOMEM;
     }
 
+    if (!proc_create_data(PROC_MBOX_INFO, 0444, bmdi->tsh_proc_dir,
+                          &mbox_info_fops, bmdi)) {
+        pr_err("Failed to create proc file %s\n", PROC_MBOX_INFO);
+        if (bmdi->tsh_proc_dir_owned)
+            proc_remove(bmdi->tsh_proc_dir);
+        bmdi->tsh_proc_dir = NULL;
+        return -ENOMEM;
+    }
+
     pr_info("BMDev proc interface created at /proc/%s/\n",
             display_name);
     pr_info("  - Control interface: /proc/%s/%s\n",
@@ -1429,21 +1620,42 @@ int bmdev_test_proc_init(struct bm_device_info *bmdi)
 
 void bmdev_test_proc_exit(struct bm_device_info *bmdi)
 {
+    struct bm84x6_debug_ctx *ctx;
+    int i;
+
     pr_info("Cleaning up BMDev test proc interface\n");
 
-    if (global_test_thread.running) {
-        pr_info("Stopping global test thread during module exit\n");
-        stop_global_test();
-    }
+    if (!bmdi)
+        return;
 
-    /* thread_mutex is global (shared by debug harness on all chips);
-     * do not destroy it per-chip — destroying on chip0 then reusing on
-     * chip1 would be a use-after-free. */
+    ctx = debug_ctx(bmdi);
+    if (ctx) {
+        if (ctx->test_thread.running)
+            stop_global_test(bmdi);
+
+        /* Idempotent cleanup: normal remove order already ran
+         * bmdev_scaler_log_deinit(), probe error paths may not have. */
+        stop_log_threads(bmdi);
+        for (i = 0; i < bmdi->cinfo.tpu_core_num && i < NUM_CORES; i++) {
+            if (ctx->cores[i].vaddr) {
+                iounmap(ctx->cores[i].vaddr);
+                ctx->cores[i].vaddr = NULL;
+                ctx->cores[i].buffer = NULL;
+            }
+        }
+    }
 
     if (bmdi->tsh_proc_dir && bmdi->tsh_proc_dir_owned) {
         proc_remove(bmdi->tsh_proc_dir);
     }
     bmdi->tsh_proc_dir = NULL;
+
+    /* Keep the context valid until the proc entries are gone, then free it. */
+    if (ctx) {
+        mutex_destroy(&ctx->thread_mutex);
+        bmdi->debug84x6 = NULL;
+        kfree(ctx);
+    }
 
     pr_info("BMDev test proc interface removed successfully\n");
 }

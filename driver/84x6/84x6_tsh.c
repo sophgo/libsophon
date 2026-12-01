@@ -88,6 +88,23 @@ int tsh_get_irq_hwq_index(void)
     return 0;
 }
 
+/*
+ * The C906 app (bmcpu) blocks on bit0 of the per-core TPU scheduler FIFO
+ * before it initializes the shared header.  On SoC tsh_init() sets that
+ * bit as part of the full TSH bring-up.  PCIe has no reachable TSH block
+ * (its config registers read back 0xffffffff), but the C906 still needs
+ * the bit, so set it directly.  Only the enable bit is touched here.
+ */
+void bm84x6_tpufifo_enable(struct bm_device_info *bmdi)
+{
+    int coreID;
+
+    for (coreID = 0; coreID < bmdi->cinfo.tpu_core_num; coreID++)
+        tpusys_write_32(bmdi,
+                        TXPSYS0_TPU_SCH_FIFO_REG + coreID * TXPSYS_OFFSET,
+                        1);
+}
+
 static void tshfifo_init(struct bm_device_info *bmdi, int coreID,
                          enum tsh_mode mode)
 {

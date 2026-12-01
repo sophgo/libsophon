@@ -238,7 +238,7 @@ static int _drv_venc_recv_qbuf(mmf_chn_s chn, vb_blk blk)
     venc_chn VencChn = chn.chn_id;
 
     // sanity check
-    if (VencChn >= VC_MAX_CHN_NUM) {
+    if (VencChn < 0 || VencChn >= MAX_VENC_CHN_TOTAL) {
         DRV_VENC_ERR("invalid venc chn\n");
         return -1;
     }
@@ -486,6 +486,11 @@ VENC_EVENT_HANDLER_ERR_2:
 
 static int _check_venc_chn_handle(venc_chn VeChn)
 {
+    if (VeChn < 0 || VeChn >= MAX_VENC_CHN_TOTAL) {
+        DRV_VENC_ERR("invalid VENC Chn #%d\n", VeChn);
+        return DRV_ERR_VENC_INVALID_CHNID;
+    }
+
     if (handle == NULL) {
         DRV_VENC_ERR("Call VENC Destroy before Create, failed\n");
         return DRV_ERR_VENC_UNEXIST;
@@ -548,7 +553,7 @@ int drv_venc_init(void)
         s32Ret = DRV_ERR_VENC_NOMEM;
     }
 
-    vencVbCtx = vzalloc(VENC_MAX_CHN_NUM*sizeof(venc_vb_ctx));
+    vencVbCtx = vzalloc(MAX_VENC_CHN_TOTAL * sizeof(*vencVbCtx));
     return s32Ret;
 }
 
@@ -2572,6 +2577,9 @@ int drv_venc_get_left_streamframes(int VeChn)
     venc_chn_vars *pChnVars = NULL;
     venc_chn_status_s *pChnStat = NULL;
 
+    if (VeChn < 0 || VeChn >= MAX_VENC_CHN_TOTAL)
+        return 0;
+
     if (handle == NULL) {
         return -1;
     }
@@ -3185,6 +3193,11 @@ int drv_venc_create_chn(venc_chn VeChn, const venc_chn_attr_s *pstAttr)
     int s32Ret = 0;
     venc_chn_context *pChnHandle = NULL;
     venc_enc_ctx *pEncCtx = NULL;
+
+    if (VeChn < 0 || VeChn >= MAX_VENC_CHN_TOTAL) {
+        DRV_VENC_ERR("invalid VeChn %d\n", VeChn);
+        return DRV_ERR_VENC_INVALID_CHNID;
+    }
 
     s32Ret = _drv_init_chn_ctx(VeChn, pstAttr);
     if (s32Ret != 0) {
@@ -4002,6 +4015,11 @@ int drv_venc_destroy_chn(venc_chn VeChn)
     //           .dev_id = 0,
     //           .chn_id = 0};
 
+    if (VeChn < 0 || VeChn >= MAX_VENC_CHN_TOTAL) {
+        DRV_VENC_ERR("invalid VeChn %d\n", VeChn);
+        return DRV_ERR_VENC_INVALID_CHNID;
+    }
+
     if (handle == NULL || handle->chn_handle[VeChn] == NULL) {
         DRV_VENC_INFO("VdChn: %d already destoryed.\n", VeChn);
         return s32Ret;
@@ -4076,7 +4094,7 @@ int drv_venc_destroy_chn(venc_chn VeChn)
         venc_chn i = 0;
         unsigned char bFreeVencHandle = 1;
 
-        for (i = 0; i < VENC_MAX_CHN_NUM; i++) {
+        for (i = 0; i < MAX_VENC_CHN_TOTAL; i++) {
             if (handle->chn_handle[i] != NULL) {
                 bFreeVencHandle = 0;
                 break;

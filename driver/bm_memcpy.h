@@ -5,6 +5,8 @@
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
+#include <linux/spinlock.h>
+#include <linux/wait.h>
 #include <asm/pgalloc.h>
 #include "bm_cdma.h"
 
@@ -38,6 +40,17 @@ struct mmap_info {
 	size_t size;
 };
 
+/* dual-cdma transfer statistics, one instance per device */
+struct xfer_info {
+	u64 cdma_xfer_status;
+	u64 cdma0_xfer_sz;
+	u64 cdma1_xfer_sz;
+	u64 cdma_send_us;
+	u64 cdma_start_us;
+	u64 cdma0_end_us;
+	u64 cdma1_end_us;
+};
+
 struct bm_memcpy_info {
 	struct bm_stagemem stagemem_s2d;
 	struct bm_stagemem stagemem_d2s;
@@ -52,6 +65,10 @@ struct bm_memcpy_info {
 	struct mutex cdma_mutex1;
 	struct mutex p2p_mutex;
 	int cdma_max_payload;
+
+	struct xfer_info dual_cdma_xfer;
+	wait_queue_head_t dual_cdma_wq;
+	spinlock_t dual_cdma_lock;	/* protects dual_cdma_xfer.cdma_xfer_status */
 
 	struct iommu_ctrl iommuctl;
 	int (*bm_memcpy_init)(struct bm_device_info *);

@@ -130,20 +130,24 @@ static void bm1684_init_i2c_for_mcu(struct bm_device_info *bmdi)
 
 int bm1684_correct_hw_version(struct bm_device_info *bmdi, u8 hw_version)
 {
-	static u8 chip0_hw_version = 0;
+	struct bm_card *bmcd = bmdi->bmcd;
 
 	bm1684_card_get_chip_index(bmdi);
 
 	if (BM1684_BOARD_TYPE(bmdi) != BOARD_TYPE_SC5_PLUS)
 		return 0;
 
+	/* chip0 value is shared by all chips of the same card */
+	if (!bmcd)
+		return 0;
+
 	if ((bmdi->cinfo.chip_index == 0) && (BM1684_HW_VERSION(bmdi) != 0x0)) {
-		chip0_hw_version = hw_version;
+		bmcd->chip0_hw_version = hw_version;
 	}
 
-	if ((bmdi->cinfo.chip_index != 0) && (chip0_hw_version != 0)) {
+	if ((bmdi->cinfo.chip_index != 0) && (bmcd->chip0_hw_version != 0)) {
 		bmdi->cinfo.board_version &= 0xFFFFFF00;
-		bmdi->cinfo.board_version |= chip0_hw_version;
+		bmdi->cinfo.board_version |= bmcd->chip0_hw_version;
 	}
 
 	return 0;

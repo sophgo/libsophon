@@ -146,8 +146,23 @@ void __iomem *bm_get_devmem_vaddr(struct bm_device_info *bmdi, u64 address)
 u32 bm_read32(struct bm_device_info *bmdi, u64 address)
 {
 	u32 offset = 0;
+	u32 val = 0;
 	void __iomem *bar_vaddr = NULL;
 	struct bm_bar_info *pbar_info = &bmdi->cinfo.bar_info;
+
+	/* Per-chip sliding BAR1 windows (84x6).  The callback reprograms the
+	 * window and performs the access under bari->slide_lock, so another
+	 * task (debug proc, load-fw ioctl, INTC hardirq) cannot retarget the
+	 * window between resolve and use.  NULL on 1684/1688 and SOC builds,
+	 * so those paths stay unchanged.
+	 *
+	 * Only 32-bit accesses resolve sliding windows.  The 8/16-bit
+	 * accessors go through bm_get_devmem_vaddr() and do not; no user
+	 * touches the intercepted ranges with those widths.  bm_read64() is
+	 * two bm_read32() calls and therefore does resolve each half. */
+	if (pbar_info->slide_read32 &&
+	    pbar_info->slide_read32(pbar_info, address, &val))
+		return val;
 
 	bm_get_bar_offset(pbar_info, address, &bar_vaddr, &offset);
 	if (bar_vaddr) {
@@ -162,6 +177,12 @@ u32 bm_write32(struct bm_device_info *bmdi, u64 address, u32 data)
 	u32 offset = 0;
 	void __iomem *bar_vaddr = NULL;
 	struct bm_bar_info *pbar_info = &bmdi->cinfo.bar_info;
+
+	/* See bm_read32(): the callback keeps resolve + MMIO atomic with
+	 * respect to other tasks that reprogram the same sliding window. */
+	if (pbar_info->slide_write32 &&
+	    pbar_info->slide_write32(pbar_info, address, data))
+		return 0;
 
 	bm_get_bar_offset(pbar_info, address, &bar_vaddr, &offset);
 	if (bar_vaddr) {

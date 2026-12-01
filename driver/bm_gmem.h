@@ -59,6 +59,7 @@ struct bm_gmem_info {
 	struct mutex gmem_mutex;
 	struct ion_device idev;
 	struct reserved_mem_info resmem_info;
+	unsigned int next_heap_id;
 	int (*bm_gmem_init)(struct bm_device_info *);
 	void (*bm_gmem_deinit)(struct bm_device_info *);
 };

@@ -6,9 +6,13 @@
 #include <linux/platform_device.h>
 #include <linux/dma-mapping.h>
 #include <asm/io.h>
+#include <linux/fs.h>
 
 #include "jpuapi.h"
 #include "jpeg_api.h"
+#ifndef PLATFORM_SOC
+extern int bm_jpeg_dump_bitstream_enabled(void);
+#endif
 #include "jpulog.h"
 #include "jpu_helper.h"
 #include "jpuapifunc.h"
@@ -1032,6 +1036,14 @@ static int _jpeg_dump_register(int core_idx, int inst_idx)
     return 0;
 }
 /* send jpu data to decode or encode */
+static void _jpeg_reset_core(int core_idx)
+{
+    JpgRet ret = JPU_SWResetAndStart(core_idx);
+
+    if (ret != JPG_RET_SUCCESS)
+        JLOG(ERR, "JPU_SWResetAndStart failed for core %d, ret:%d\n", core_idx, ret);
+}
+
 int jpeg_enc_send_frame(drv_jpg_handle handle, DRVFRAMEBUF *data, int timeout)
 {
     int ret = JPG_RET_SUCCESS;
@@ -1118,6 +1130,7 @@ int jpeg_enc_send_frame(drv_jpg_handle handle, DRVFRAMEBUF *data, int timeout)
             irq_status[pst_handle->core_idx],jpu_core_irq_count[pst_handle->core_idx]);
             _jpeg_dump_register(pst_handle->core_idx, pst_handle->handle->instIndex);
             ret = JPU_EncGetOutputInfo(pst_handle->handle, &pst_handle->output_info);
+            JPU_SWResetAndStart(pst_handle->core_idx);
             JpgLeaveLock();
             JPU_ReleaseCore(pst_handle->core_idx);
             return ENC_TIMEOUT;
@@ -1137,6 +1150,7 @@ int jpeg_enc_send_frame(drv_jpg_handle handle, DRVFRAMEBUF *data, int timeout)
             ret = _process_stream_buffer_full(pst_handle);
             if (ret != JPG_RET_SUCCESS) {
                 JPU_SetJpgPendingInstEx(pst_handle->handle, NULL);
+                _jpeg_reset_core(pst_handle->core_idx);
                 JPU_ReleaseCore(pst_handle->core_idx);
                 return ret;
             }
@@ -1154,6 +1168,7 @@ int jpeg_enc_send_frame(drv_jpg_handle handle, DRVFRAMEBUF *data, int timeout)
     pst_handle->handle->u64EndTime = jpgGetCurrentTime();
     ret = JPU_EncGetOutputInfo(pst_handle->handle, &pst_handle->output_info);
     if (ret != JPG_RET_SUCCESS) {
+        _jpeg_reset_core(pst_handle->core_idx);
         JPU_ReleaseCore(pst_handle->core_idx);
         JLOG(ERR, "JPU_EncGetOutputInfo failed Error code is 0x%x \n", ret);
         return ret;
@@ -1412,7 +1427,61 @@ static void _enqueue_disp_frame(JPEG_DEC_HANDLE *pst_handle, FrameBuffer frame_b
     return ;
 }
 
-/* send jpu data to decode or encode */
+static void _jpeg_dump_fail_bs(JPEG_DEC_HANDLE *pst_handle, void *data, int length,
+                               const char *tag)
+{
+#ifndef PLATFORM_SOC
+    static atomic_t s_dump_seq = ATOMIC_INIT(0);
+    int seq;
+    unsigned char *rb = NULL;
+    struct file *f;
+    loff_t pos;
+    char path[128];
+    ssize_t written;
+
+    if (!bm_jpeg_dump_bitstream_enabled() || length <= 0)
+        return;
+
+    seq = atomic_inc_return(&s_dump_seq);
+    if (seq > 50)
+        return;
+
+    rb = vmalloc(length);
+    if (rb != NULL) {
+        jdi_read_memory_soc(pst_handle->soc_idx, pst_handle->stream_buffer.phys_addr,
+                            rb, length, pst_handle->open_param.streamEndian);
+        snprintf(path, sizeof(path), "/tmp/jpegfailB_%03d_%s_dev.jpg", seq, tag);
+        pos = 0;
+        f = filp_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (!IS_ERR(f)) {
+            written = kernel_write(f, rb, length, &pos);
+            if (written < 0)
+                JLOG(ERR, "dump dev bitstream failed, ret:%zd\n", written);
+            filp_close(f, NULL);
+        }
+        vfree(rb);
+    }
+
+    snprintf(path, sizeof(path), "/tmp/jpegfailB_%03d_%s_src.jpg", seq, tag);
+    pos = 0;
+    f = filp_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (!IS_ERR(f)) {
+        written = kernel_write(f, data, length, &pos);
+        if (written < 0)
+            JLOG(ERR, "dump src bitstream failed, ret:%zd\n", written);
+        filp_close(f, NULL);
+    }
+
+    JLOG(ERR, "dump bitstream #%d tag=%s len=%d -> /tmp/jpegfailB_%03d_%s_{dev,src}.jpg\n",
+         seq, tag, length, seq, tag);
+#else
+    (void)pst_handle;
+    (void)data;
+    (void)length;
+    (void)tag;
+#endif
+}
+
 int jpeg_dec_send_stream(drv_jpg_handle handle, void *data, int length, int timeout)
 {
     int ret = JPG_RET_SUCCESS;
@@ -1452,9 +1521,9 @@ int jpeg_dec_send_stream(drv_jpg_handle handle, void *data, int length, int time
 
     ret = jdi_write_memory_soc(pst_handle->soc_idx, pst_handle->stream_buffer.phys_addr, data, length, pst_handle->open_param.streamEndian);
     if (ret != length) {
-        JLOG(ERR, "jdi_write_memory failed [%d < %d]\n", ret, length);
+        JLOG(ERR, "jdi_write_memory failed [%d < %d], skip decode\n", ret, length);
         JPU_ReleaseCore(pst_handle->core_idx);
-        return ret;
+        return JPG_RET_FAILURE;
     }
 
     ret = JPU_DecUpdateBitstreamBuffer(pst_handle->handle, length);
@@ -1489,6 +1558,9 @@ int jpeg_dec_send_stream(drv_jpg_handle handle, void *data, int length, int time
         }
 
         JLOG(ERR, "JPU_DecStartOneFrame failed Error code is 0x%x \n", ret );
+        _jpeg_dump_fail_bs(pst_handle, data, length, "startframe");
+        _jpeg_reset_core(pst_handle->core_idx);
+        JPU_ReleaseCore(pst_handle->core_idx);
         return ret;
     }
 
@@ -1497,7 +1569,9 @@ int jpeg_dec_send_stream(drv_jpg_handle handle, void *data, int length, int time
             JLOG(ERR, "Error dec: timeout happened,core:%d inst %d, reason:%d, irq_status:%d, irq_cnt:%d\n",
             pst_handle->core_idx, pst_handle->handle->instIndex, int_reason,
             irq_status[pst_handle->core_idx],jpu_core_irq_count[pst_handle->core_idx]);
+            _jpeg_dump_fail_bs(pst_handle, data, length, "timeout");
             _jpeg_dump_register(pst_handle->core_idx, pst_handle->handle->instIndex);
+            JPU_SWResetAndStart(pst_handle->core_idx);
             JPU_SetJpgPendingInstEx(pst_handle->handle, NULL);
             JpgLeaveLock();
             JPU_ReleaseCore(pst_handle->core_idx);
@@ -1527,15 +1601,21 @@ int jpeg_dec_send_stream(drv_jpg_handle handle, void *data, int length, int time
     ret = JPU_DecGetOutputInfo(pst_handle->handle, &pst_handle->output_info);
     if (ret != JPG_RET_SUCCESS) {
         JLOG(ERR, "JPU_DecGetOutputInfo failed Error code is 0x%x \n", ret );
+        _jpeg_dump_fail_bs(pst_handle, data, length, "getoutput");
+        _jpeg_reset_core(pst_handle->core_idx);
         JPU_ReleaseCore(pst_handle->core_idx);
         return ret;
     }
 
-    JPU_ReleaseCore(pst_handle->core_idx);
     if (pst_handle->output_info.decodingSuccess == 0) {
         JLOG(ERR, "JPU_DecGetOutputInfo decode fail\n");
+        _jpeg_dump_fail_bs(pst_handle, data, length, "decodefail");
+        _jpeg_reset_core(pst_handle->core_idx);
+        JPU_ReleaseCore(pst_handle->core_idx);
         return JPG_RET_FAILURE;
     }
+
+    JPU_ReleaseCore(pst_handle->core_idx);
 
     if (pst_handle->output_info.indexFrameDisplay == -1)
         return JPG_RET_FAILURE;

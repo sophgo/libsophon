@@ -59,6 +59,11 @@ static void change_vdec_mask(int frameIdx)
 
 static int check_vdec_chn_handle(vdec_chn VdChn)
 {
+    if (VdChn < 0 || VdChn >= MAX_VDEC_CHN_TOTAL) {
+        DRV_VDEC_ERR("invalid VDEC Chn #%d\n", VdChn);
+        return DRV_ERR_VDEC_INVALID_CHNID;
+    }
+
     if (vdec_handle == NULL) {
         DRV_VDEC_ERR("Call VDEC Destroy before Create chn:%d, failed\n", VdChn);
         return DRV_ERR_VDEC_UNEXIST;
@@ -430,6 +435,9 @@ int vdec_get_output_frame_count(vdec_chn VdChn)
     vdec_chn_context *pChnHandle = NULL;
     int s32Ret = 0;
 
+    if (VdChn < 0 || VdChn >= MAX_VDEC_CHN_TOTAL)
+        return 0;
+
     if (vdec_handle == NULL) {
         return -1;
     }
@@ -469,6 +477,11 @@ int drv_vdec_create_chn(vdec_chn VdChn, const vdec_chn_attr_s *pstAttr)
     int s32Ret = 0;
 
     DRV_VDEC_API("VdChn = %d\n", VdChn);
+
+    if (VdChn < 0 || VdChn >= MAX_VDEC_CHN_TOTAL) {
+        DRV_VDEC_ERR("invalid VdChn %d\n", VdChn);
+        return DRV_ERR_VDEC_INVALID_CHNID;
+    }
 
     vdec_init();
 
@@ -576,6 +589,11 @@ int drv_vdec_destroy_chn(vdec_chn VdChn)
     struct drv_vdec_vb_ctx *pVbCtx = NULL;
     vdec_chn_context *pChnHandle = NULL;
     DRV_VDEC_API("\n");
+
+    if (VdChn < 0 || VdChn >= MAX_VDEC_CHN_TOTAL) {
+        DRV_VDEC_ERR("invalid VdChn %d\n", VdChn);
+        return DRV_ERR_VDEC_INVALID_CHNID;
+    }
 
     if (vdec_handle == NULL || vdec_handle->chn_handle[VdChn] == NULL) {
         DRV_VDEC_INFO("VdChn: %d already destoryed.\n", VdChn);

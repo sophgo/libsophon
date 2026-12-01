@@ -23,6 +23,11 @@
 
 #define BM84X6_TSH_IRQ_ID      83
 
+/* Mailbox completion interrupt on PCIe (182-187 is the free range; 182 is
+ * already used by VETH). The C906 app raises this INTC bit, which reaches
+ * the host through the single PCIe MSI and is dispatched by bmdrv_do_irq(). */
+#define BM84X6_MBOX_IRQ_ID     183
+
 #ifndef SOC_MODE
 struct bm_device_info;
 

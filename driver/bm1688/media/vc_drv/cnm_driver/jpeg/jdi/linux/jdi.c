@@ -398,7 +398,15 @@ size_t jdi_write_memory_soc(int soc_idx, unsigned long addr, unsigned char *data
     offset = addr - (unsigned long)jdb.phys_addr;
     memcpy((void *)((unsigned long)jdb.virt_addr+offset), data, len);
 #else
-    pcie_memcpy_s2d(jdb.soc_idx, addr, (void *)data, len);
+    {
+        int s2d_ret = pcie_memcpy_s2d(jdb.soc_idx, addr, (void *)data, len);
+
+        if (s2d_ret) {
+            JLOG(ERR, "pcie_memcpy_s2d failed ret=%d soc=%d addr=0x%lx len=%zu\n",
+                s2d_ret, jdb.soc_idx, addr, len);
+            return -1;
+        }
+    }
 #endif
     if(jdb.is_cached)
     {

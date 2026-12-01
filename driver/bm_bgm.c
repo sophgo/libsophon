@@ -32,8 +32,6 @@
 
 #define ION_CARVEOUT_ALLOCATE_FAIL	-1
 
-extern int heap_id;
-
 static phys_addr_t ion_carveout_allocate(struct ion_heap *heap,
 					 unsigned long size)
 {
@@ -550,7 +548,7 @@ void ion_device_add_heap(struct bm_device_info *bmdi, struct ion_heap *heap)
 
 	heap->dev = dev;
 	down_write(&dev->lock);
-	heap->id = heap_id++;
+	heap->id = bmdi->gmem_info.next_heap_id++;
 	INIT_LIST_HEAD(&heap->node);
 	list_add(&heap->node, &dev->heaps);
 

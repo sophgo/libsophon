@@ -288,8 +288,14 @@ int bmdrv_api_init(struct bm_device_info *bmdi, u32 core, u32 channel)
 			mutex_init(&(bmdi->lib_dyn_info->bmcpu_lib_mutex));
 			INIT_LIST_HEAD(&(bmdi->exec_func.func_list));
 			mutex_init(&(bmdi->exec_func.exec_func.bm_get_func_mutex));
-			gp_reg_write_enh(bmdi, GP_REG_MESSAGE_WP_CHANNEL_XPU, 0);
-			gp_reg_write_enh(bmdi, GP_REG_MESSAGE_RP_CHANNEL_XPU, 0);
+			if (bmdi->cinfo.chip_id != BM_CHIP_ID_1688) {
+				gp_reg_write_enh(bmdi, GP_REG_MESSAGE_WP_CHANNEL_XPU, 0);
+				gp_reg_write_enh(bmdi, GP_REG_MESSAGE_RP_CHANNEL_XPU, 0);
+			}
+		}
+		if (bmdi->cinfo.chip_id == BM_CHIP_ID_1688) {
+			gp_reg_write_idx(bmdi, GP_REG_MESSAGE_WP_CHANNEL_XPU, 0, core);
+			gp_reg_write_idx(bmdi, GP_REG_MESSAGE_RP_CHANNEL_XPU, 0, core);
 		}
 		if (ret != 0) {
 			dev_err(bmdi->dev, "kfifo_alloc failed! ret=%d, size=%d\n", ret, bmdi->cinfo.share_mem_size *4);
@@ -303,6 +309,10 @@ int bmdrv_api_init(struct bm_device_info *bmdi, u32 core, u32 channel)
 			bmdi->lib_info = kzalloc(sizeof(struct bmcpu_lib), GFP_KERNEL);
 			INIT_LIST_HEAD(&(bmdi->lib_info->lib_list));
 			mutex_init(&(bmdi->lib_info->bmcpu_lib_mutex));
+			if (bmdi->cinfo.chip_id == BM_CHIP_ID_1688) {
+				gp_reg_write_enh(bmdi, GP_REG_MESSAGE_WP_CHANNEL_CPU, 0);
+				gp_reg_write_enh(bmdi, GP_REG_MESSAGE_RP_CHANNEL_CPU, 0);
+			}
 		}
 	}
 
@@ -478,11 +488,10 @@ static int bmdrv_api_unload_lib_process(struct bm_device_info *bmdi, bm_api_ext_
 static int bmdrv_api_dyn_get_func_process(struct bm_device_info *bmdi, bm_api_ext_t *p_bm_api)
 {
 	int ret;
-	static int f_id = 22;
 	struct bmdrv_exec_func *func_node;
 	struct list_head *pos;
 	int fun_flag = 0;
-	//TODO: P mutex
+
 	mutex_lock(&(bmdi->exec_func.exec_func.bm_get_func_mutex));
 	func_node = (struct bmdrv_exec_func *)kmalloc(sizeof(struct bmdrv_exec_func), GFP_KERNEL);
 	if (!func_node) {
@@ -502,6 +511,7 @@ static int bmdrv_api_dyn_get_func_process(struct bm_device_info *bmdi, bm_api_ex
     if(bmdi->cinfo.chip_id != BM_CHIP_ID_84X6) {
 		if (func_node->exec_func.core_id != 0 && func_node->exec_func.core_id != 1) {
 			pr_err("[%s: %d]error bm-sophon%d function core_id=0x%x\n", __FILE__, __LINE__, bmdi->dev_index,func_node->exec_func.core_id);
+			mutex_unlock(&(bmdi->exec_func.exec_func.bm_get_func_mutex));
 			kfree(func_node);
 			return -1;
 	    }
@@ -519,15 +529,15 @@ static int bmdrv_api_dyn_get_func_process(struct bm_device_info *bmdi, bm_api_ex
 				}
 		}
     }
-	mutex_unlock(&(bmdi->exec_func.exec_func.bm_get_func_mutex));
 
 	if (fun_flag == 0) {
-		func_node->exec_func.f_id = f_id++;
-		//TODO: V mutex
-		mutex_lock(&(bmdi->exec_func.exec_func.bm_get_func_mutex));
+		/* allocate ID and insert under the same lock so concurrent
+		 * callers cannot get duplicate function IDs.
+		 */
+		func_node->exec_func.f_id = bmdi->exec_func.next_func_id++;
 		list_add_tail(&(func_node->func_list), &(bmdi->exec_func.func_list));
-		mutex_unlock(&(bmdi->exec_func.exec_func.bm_get_func_mutex));
 	}
+	mutex_unlock(&(bmdi->exec_func.exec_func.bm_get_func_mutex));
 
 	PR_DEBUG("get func on core %d, func id = %d , func name = %s\n", func_node->exec_func.core_id,
 				func_node->exec_func.f_id, func_node->exec_func.func_name);
@@ -685,6 +695,17 @@ static int ksend_api(struct bm_device_info *bmdi, struct file *file, unsigned ch
 	if (bmdev_gmem_get_handle_info(bmdi, file, &h_info)) {
 		pr_err("bm-sophon%d bmdrv: file list is not found!\n", bmdi->dev_index);
 		return -EINVAL;
+	}
+
+	/* 84x6 has no usable TSH: on PCIe the TSH block is unreachable and on
+	 * SoC the C906 mailbox is the transport. Reject immediately when the
+	 * mailbox is not ready instead of queueing an API that can never
+	 * complete and waiting out the sync timeout.
+	 */
+	if (bmdi->cinfo.chip_id == BM_CHIP_ID_84X6 && !bmdev_mbox_ready(bmdi)) {
+		pr_err("bm-sophon%d: mailbox not ready, reject send api\n",
+		       bmdi->dev_index);
+		return -EBUSY;
 	}
 
 	if (bmdi->cinfo.chip_id == BM_CHIP_ID_84X6) {
@@ -862,7 +883,7 @@ static int ksend_api(struct bm_device_info *bmdi, struct file *file, unsigned ch
                                                 group_num, block_num, hwq_bind_idx, phy_offset);
 		hwq_packet = (phy_offset & 0xFFFFFC00)| ((group_num & 0x1f)<<5) | (block_num & 0x1f);
 
-		if (bmdev_mbox_ready()) {
+		if (bmdev_mbox_ready(bmdi)) {
 			u64 mbox_info = 0;
 
 			ret = bmdev_mbox_submit(bmdi, hwq_bind_idx, (u32)phy_offset,
@@ -1023,6 +1044,14 @@ int bmdrv_send_api(struct bm_device_info *bmdi, struct file *file, unsigned long
 	if (bmdev_gmem_get_handle_info(bmdi, file, &h_info)) {
 		pr_err("bm-sophon%d bmdrv: file list is not found!\n", bmdi->dev_index);
 		return -EINVAL;
+	}
+
+	/* See ksend_api(): 84x6 has no usable TSH; reject when the mailbox is
+	 * not ready instead of queueing an API that can never complete. */
+	if (bmdi->cinfo.chip_id == BM_CHIP_ID_84X6 && !bmdev_mbox_ready(bmdi)) {
+		pr_err("bm-sophon%d: mailbox not ready, reject send api\n",
+		       bmdi->dev_index);
+		return -EBUSY;
 	}
 
 	if (api_from_userspace) {
@@ -1370,9 +1399,15 @@ int bmdrv_send_api(struct bm_device_info *bmdi, struct file *file, unsigned long
 				phy_offset = bm84x6_shmem_get_offset(bmdi, mem_handle);
 				//workaroud for sync mode when the kernel only needs 3 blocks
 				api_header.api_handle = 0;
+#ifndef SOC_MODE
+				/* The TSH block is unreachable on PCIe and the
+				 * mailbox transport does not need it. */
+				if (0) {
+#else
 				if(TSH_SYNC_MODE == tsh_getmode(bmdi)
 					&& bm_api.api_id == 0x90000003
 					&& block_num == 2 ) { // 3 block
+#endif
 					block_num++; //force to 4 block
 					api_header.api_handle |= TSH_SYNC_MODE << 8;
 					api_header.api_handle |= 1;
@@ -1382,7 +1417,7 @@ int bmdrv_send_api(struct bm_device_info *bmdi, struct file *file, unsigned long
 						bm_api.api_id, group_num, block_num, hwq_bind_idx, phy_offset);
 				hwq_packet = (phy_offset & 0xFFFFFC00)| ((group_num & 0x1f)<<5) | (block_num & 0x1f);
 
-				if (bmdev_mbox_ready()) {
+				if (bmdev_mbox_ready(bmdi)) {
 					u64 mbox_info = 0;
 
 					ret = bmdev_mbox_submit(bmdi, hwq_bind_idx,

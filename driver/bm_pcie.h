@@ -59,6 +59,7 @@ void bmdrv_init_devid_array(void);
 int bmdrv_check_domain_bdf(int domain_bdf);
 void bmdrv_dump_pcie_record(void);
 int bmdrv_alloc_dev_index(struct pci_dev *pdev);
+void bmdrv_free_dev_index(int dev_index);
 
 struct bm_pcie_record {
 	int domain_bdf;

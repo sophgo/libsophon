@@ -22,6 +22,14 @@
 
 #define CDMA_SEL_OFFSET 0x100000
 
+/*
+ * Polling-mode completion budget: CDMA_POLL_COUNT iterations of udelay(1) plus
+ * one register read. One iteration takes about 1.7 to 4.7 us on CV84X6, so
+ * 10000 iterations wait roughly 30 ms (17 to 47 ms). The previous value of
+ * 3000 gave only 6 to 14 ms. Firmware images are downloaded in polling mode.
+ */
+#define CDMA_POLL_COUNT 10000
+
 static DECLARE_WAIT_QUEUE_HEAD(req_waitq);
 
 #define WAIT_IRQ_COMPLETE
@@ -84,7 +92,7 @@ u32 bm84x6_cdma_transfer(struct bm_device_info *bmdi, struct file *file,
     u32 reg_val = 0;
     u64 src = parg->src;
     u64 dst = parg->dst;
-    u32 count = 3000;
+    u32 count = CDMA_POLL_COUNT;
     u32 nv_cdma_start_us = 0;
     u32 nv_cdma_end_us = 0;
     u32 nv_cdma_send_us = 0;
@@ -229,6 +237,7 @@ u32 bm84x6_cdma_transfer(struct bm_device_info *bmdi, struct file *file,
 //////////////////////cdma_setting_apply  end
     /* Using interrupt(10s timeout) or polling for detect cmda done */
     nv_cdma_start_us = bm84x6_timer_get_time_us(bmdi);
+    reinit_completion(&memcpy_info->cdma_done0);
     cdma_reg_write(bmdi, CDMA_CMD_ACCP0, reg_val);
     if (parg->intr) {
         PR_TRACE("wait cdma\n");
@@ -666,7 +675,7 @@ static int bm84x6_single_cdma_transfer(struct bm_device_info *bmdi,
     struct bm_trace_item *ptitem = NULL;
     struct bm_memcpy_info *memcpy_info = &bmdi->memcpy_info;
     u32 reg_val = 0;
-    u32 count = 3000;
+    u32 count = CDMA_POLL_COUNT;
     u32 reg_accp0 = 0;
     pid_t api_pid;
     u32 timeout_ms = bmdi->cinfo.delay_ms;
@@ -728,6 +737,10 @@ static int bm84x6_single_cdma_transfer(struct bm_device_info *bmdi,
 
     ret = cdma_setting_apply(bmdi, parg, &reg_accp0, cdma_id, lock_cdma);
     nv_cdma_start_us = bm84x6_timer_get_time_us(bmdi);
+    if (cdma_id == 0)
+        reinit_completion(&memcpy_info->cdma_done0);
+    else if (cdma_id == 1)
+        reinit_completion(&memcpy_info->cdma_done1);
     dual_cdma_reg_write(bmdi, CDMA_CMD_ACCP0, reg_accp0, cdma_id);
     if (parg->intr) {
         PR_TRACE("wait cdma\n");

@@ -244,11 +244,16 @@ static void bmdev_handle_hwq_tasklet_func(struct bm_device_info *bmdi,
     pr_debug("tasklet completed\n");
 }
 
-static int mbox_owns_completion;
-
-void bmdev_mbox_take_completion(int on)
+void bmdev_mbox_take_completion(struct bm_device_info *bmdi, int on)
 {
-    mbox_owns_completion = on ? 1 : 0;
+    bm_kernel_info *pstBmKernelInfo;
+
+    if (!bmdi)
+        return;
+    pstBmKernelInfo = bmdi->pstBmKernelInfo;
+    if (!pstBmKernelInfo)
+        return;
+    pstBmKernelInfo->mbox_owns_completion = on ? true : false;
 }
 
 void bmdev_mbox_complete_hwq(struct bm_device_info *bmdi, int hwq_idx)
@@ -306,19 +311,19 @@ static void bmdev_tsh_irq_tasklet_handle(unsigned long data)
 {
 
     struct bm_device_info *bmdi = (struct bm_device_info *)data;
-    bm_kernel_info *pstBmKernelInfo = bmdi->pstBmKernelInfo;
+    bm_kernel_info *pstBmKernelInfo;
     bm_hw_q_info *pst_hw_q_info;
     int i;
     u64 current_done_count[NUM_HWQS];
-    static u64 previous_done_count[NUM_HWQS] = { 0 };
     bool irq_handled = false;
 
+    pstBmKernelInfo = bmdi ? bmdi->pstBmKernelInfo : NULL;
     if (!pstBmKernelInfo) {
         pr_err("Invalid bmdi in tasklet\n");
         return;
     }
 
-    if (mbox_owns_completion)
+    if (pstBmKernelInfo->mbox_owns_completion)
         return;
 
     pr_debug("TSH tasklet started. Polling all %d HWQs.\n", NUM_HWQS);
@@ -326,11 +331,12 @@ static void bmdev_tsh_irq_tasklet_handle(unsigned long data)
     for (i = 0; i < NUM_HWQS; i++) {
         current_done_count[i] = tsh_get_task_done_count(bmdi, i);
 
-        if (current_done_count[i] > previous_done_count[i]) {
+        if (current_done_count[i] > pstBmKernelInfo->previous_done_count[i]) {
             pr_debug("HWQ[%d] task completed. Count: %llu -> %llu\n",
-                     i, previous_done_count[i], current_done_count[i]);
+                     i, pstBmKernelInfo->previous_done_count[i],
+                     current_done_count[i]);
 
-            previous_done_count[i] = current_done_count[i];
+            pstBmKernelInfo->previous_done_count[i] = current_done_count[i];
             pst_hw_q_info = &pstBmKernelInfo->hw_q_info[i];
             bmdev_handle_hwq_tasklet_func(bmdi, pst_hw_q_info);
             irq_handled = true;
@@ -384,6 +390,7 @@ int bm84x6_task_init(struct bm_device_info *bmdi, en_tsh_mode mode)
         pstBmKernelInfo->max_depth = 64;
 
     pstBmKernelInfo->bmdi = bmdi;
+    pstBmKernelInfo->last_bound_hwq_idx = -1;
     bmdi->pstBmKernelInfo = pstBmKernelInfo;
 
     for (i = 0; i < NUM_HWQS; i++) {
@@ -440,7 +447,8 @@ int bm84x6_task_deinit(struct bm_device_info *bmdi)
     bm_hw_q_info *pst_hw_q_info;
     bm_kernel_info *pstBmKernelInfo = bmdi->pstBmKernelInfo;
 
-    bmdev_mbox_stop();
+    /* The mailbox state is per device, so this is safe on both buses. */
+    bmdev_mbox_stop(bmdi);
 
     if (!pstBmKernelInfo) {
         pr_debug("Kernel info pointer is NULL, already deinitialized\n");
@@ -636,7 +644,6 @@ int bmdev_thread_bind_hwq(struct bm_device_info *bmdi,
 {
     int target_idx = -1;
     int try_count = 0;
-    static int s_last_bound_hwq_idx = -1;
     bm_kernel_info *pstBmKernelInfo = bmdi->pstBmKernelInfo;
 
     if (!thread_info) {
@@ -651,9 +658,10 @@ int bmdev_thread_bind_hwq(struct bm_device_info *bmdi,
     mutex_lock(&hwq_global_lock);
     if (idx < 0 || idx >= NUM_HWQS) {
         do {
-            s_last_bound_hwq_idx = (s_last_bound_hwq_idx + 1) % NUM_HWQS;
+            pstBmKernelInfo->last_bound_hwq_idx =
+                (pstBmKernelInfo->last_bound_hwq_idx + 1) % NUM_HWQS;
             try_count++;
-            target_idx = s_last_bound_hwq_idx;
+            target_idx = pstBmKernelInfo->last_bound_hwq_idx;
         } while (try_count <= NUM_HWQS);
     } else
         target_idx = idx;
@@ -715,6 +723,13 @@ int bmdev_thread_unbind_hwq(struct bm_device_info *bmdi,
 int test_wakeup_consumer_thread(void *data)
 {
     struct bm_device_info *bmdi = (struct bm_device_info *)data;
+
+#ifndef SOC_MODE
+    /* This thread polls the TSH done counters; the TSH block is not
+     * reachable on PCIe, where the mailbox owns completion. */
+    pr_info("TSH wakeup thread not applicable on PCIe\n");
+    return 0;
+#endif
 
     pr_info("Wakeup thread started for all HWQs, bmdi: %p\n", bmdi);
 

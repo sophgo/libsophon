@@ -69,6 +69,15 @@ phys_addr_t bmdev_shmem_base_addr(struct bm_device_info *bmdi)
     return shm_region->base_addr;
 }
 
+void *bmdev_shmem_vaddr(struct bm_device_info *bmdi)
+{
+    struct bmtpu_shm_region *shm_region = get_shm_region(bmdi);
+
+    if (!shm_region || !shm_region->bmdev_initialized)
+        return NULL;
+    return shm_region->shmem_vaddr;
+}
+
 int bmdev_get_shm_addr_from_dts(struct bm_device_info *bmdi)
 {
     struct device *dev = bmdi->cinfo.device;
@@ -186,7 +195,7 @@ int bmdev_shared_mem_init(struct bm_device_info *bmdi)
 
 #ifndef SOC_MODE
     /* PCIe: no of_node/DTS and device addr cannot be host-ioremap'ed.
-     * The BAR1 inbound window (part 20 -> dev 0x24000000) is set up by
+     * The BAR1 inbound window (part 9 -> dev 0x1080000000) is set up by
      * bm84x6_map_bar() before io_init(); io_init() already resolved
      * shmem_base_addr into io_bar_vaddr.shmem_bar_vaddr. */
     shm_region->base_addr = bmdi->cinfo.bm_reg->shmem_base_addr;
@@ -284,6 +293,9 @@ void bmdev_shared_mem_exit(struct bm_device_info *bmdi)
     unsigned long flags;
     int leaked_handles = 0;
     unsigned int block_index;
+#ifdef SOC_MODE
+    void *shmem_vaddr = NULL;
+#endif
     struct bmtpu_shm_region *shm_region;
 
     if (!bmdi) {
@@ -323,9 +335,8 @@ void bmdev_shared_mem_exit(struct bm_device_info *bmdi)
 
     if (shm_region->is_mapped && shm_region->shmem_vaddr) {
 #ifdef SOC_MODE
-        iounmap(shm_region->shmem_vaddr);
+        shmem_vaddr = shm_region->shmem_vaddr;
 #endif
-        /* PCIe: shmem_vaddr is the BAR1 window vaddr, released by pci_deinit */
         shm_region->shmem_vaddr = NULL;
         shm_region->is_mapped = false;
     }
@@ -337,6 +348,13 @@ void bmdev_shared_mem_exit(struct bm_device_info *bmdi)
     shm_region->bmdev_initialized = false;
     spin_unlock_irqrestore(&shm_region->mem_lock, flags);
 
+#ifdef SOC_MODE
+    /* iounmap() may sleep (vunmap -> might_sleep), so it must run outside
+     * the spinlock/irqs-off section. */
+    if (shmem_vaddr)
+        iounmap(shmem_vaddr);
+#endif
+
     if (leaked_handles > 0) {
         pr_warn("BMDev: %d handles leaked during module exit\n",
                 leaked_handles);
@@ -347,10 +365,13 @@ void bmdev_shared_mem_exit(struct bm_device_info *bmdi)
         shm_region->bmdev_bitmap = NULL;
     }
 
+    pr_info("BMDev: Shared memory module exited\n");
+
+    /* init_mutex lives inside the region: unlock before freeing it. */
+    mutex_unlock(&shm_region->init_mutex);
     kfree(bmdi->pvShmemInfo);
     bmdi->pvShmemInfo = NULL;
-
-    pr_info("BMDev: Shared memory module exited\n");
+    return;
 
   out_unlock:
     mutex_unlock(&shm_region->init_mutex);
@@ -577,7 +598,6 @@ void bmdev_shared_mem_free(struct bm_device_info *bmdi, int handle)
     }
 
     if (!bmdev_validate_handle(bmdi, handle)) {
-        spin_unlock_irqrestore(&shm_region->mem_lock, flags);
         pr_err("BMDev: Invalid handle ID: %d\n", handle);
         return;
     }
@@ -628,7 +648,6 @@ unsigned long bmdev_shared_mem_get_phys_addr(struct bm_device_info *bmdi,
     }
 
     if (!bmdev_validate_handle(bmdi, handle)) {
-        spin_unlock_irqrestore(&shm_region->mem_lock, flags);
         pr_err("BMDev: Invalid handle ID: %d\n", handle);
         return 0;
     }
@@ -660,7 +679,6 @@ unsigned long bm84x6_shmem_get_offset(struct bm_device_info *bmdi,
     }
 
     if (!bmdev_validate_handle(bmdi, handle)) {
-        spin_unlock_irqrestore(&shm_region->mem_lock, flags);
         pr_err("BMDev: Invalid handle ID: %d\n", handle);
         return 0;
     }
@@ -692,7 +710,6 @@ size_t bmdev_shared_mem_get_size(struct bm_device_info *bmdi, int handle)
     }
 
     if (!bmdev_validate_handle(bmdi, handle)) {
-        spin_unlock_irqrestore(&shm_region->mem_lock, flags);
         pr_err("BMDev: Invalid handle ID: %d\n", handle);
         return 0;
     }

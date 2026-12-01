@@ -109,13 +109,14 @@ pci_unmap_single(struct pci_dev *hwdev, dma_addr_t dma_addr,
 }
 #endif
 
-static int module_init;
 static int module_exit;
 extern int dev_count;
 extern struct bm_ctrl_info *bmci;
 
 static struct bm_pcie_record bm_record[BM_PCIE_MAX_CHIP_NUM];
 static int bm_devid_inited;
+/* Protects bm_record[], bm_devid_inited and dev_index allocation. */
+static DEFINE_MUTEX(g_bm_devid_lock);
 
 #ifdef PCIE_MODE_ENABLE_CPU
 typedef struct bm_api_reset_cpu {
@@ -801,14 +802,32 @@ static int bmdrv_chip_specific_init(struct bm_device_info *bmdi)
 		pr_info("bm-sophon%d 84x6 bmdrv_chip_specific_init \n", bmdi->dev_index);
 		bmdev_shared_mem_init(bmdi);
 		bmdev_set_scaler_log_low(bmdi);
-		rc = tsh_init(bmdi, NULL);
-		if (rc) {
-			pr_warn("bm-sophon%d tsh_init failed, rc=%d, continuing without TSH\n",
-				bmdi->dev_index, rc);
-			/* non-fatal: device may need firmware loaded first */
-			rc = 0;
-		} else {
-			bm84x6_task_init(bmdi, tsh_getmode(bmdi));
+		/* The C906 app is still spinning on the scheduler FIFO, so it
+		 * cannot touch the header yet: wipe the mailbox handshake and
+		 * queue state the previous firmware load left in DDR before
+		 * releasing the app (bmcpu.c waits on TXPSYS0_TPU_SCH_FIFO_REG
+		 * and only then runs init_shared_memory() + sets
+		 * running_flag = 0xAA550001). */
+		{
+			int core;
+
+			for (core = 0; core < bmdi->cinfo.tpu_core_num; core++)
+				bm84x6_scaler_info_reset_mbox(bmdi, core);
+		}
+		/* bmcpu waits for the TPU scheduler FIFO before it initializes
+		 * the shared header. SoC does that inside tsh_init(), which
+		 * cannot run on PCIe, so enable the per-core FIFO directly. */
+		bm84x6_tpufifo_enable(bmdi);
+		/* PCIe has no reachable TSH block (its config registers read
+		 * back 0xffffffff), so the C906 mailbox is the only API
+		 * transport. Only the hwq/kfifo layer of the task code is
+		 * needed: the mbox completion path pops from it. */
+		{
+			int task_rc = bm84x6_task_init(bmdi, TSH_BYPASS_MODE);
+
+			if (task_rc)
+				pr_warn("bm-sophon%d bm84x6_task_init failed, rc=%d\n",
+					bmdi->dev_index, task_rc);
 		}
 		bmdev_test_proc_init(bmdi);
 		bmdev_scaler_log_init(bmdi);
@@ -1081,21 +1100,7 @@ int bmdrv_reset_bmcpu(struct bm_device_info *bmdi)
 }
 #endif
 
-void bmdrv_init_devid_array(void)
-{
-	int i = 0;
-	struct bm_pcie_record *p = bm_record;
-
-	if (0 == bm_devid_inited) {
-		for (i = 0; i < (BM_PCIE_MAX_CHIP_NUM); i++) {
-			memset(p, 0x0, sizeof(struct bm_pcie_record));
-			p++;
-		}
-		bm_devid_inited = 1;
-	}
-}
-
-int bmdrv_check_domain_bdf(int domain_bdf)
+static int bmdrv_check_domain_bdf_locked(int domain_bdf)
 {
 	int i = 0;
 	struct bm_pcie_record *p = bm_record;
@@ -1110,7 +1115,33 @@ int bmdrv_check_domain_bdf(int domain_bdf)
 	return -1;
 }
 
-void bmdrv_dump_pcie_record(void)
+void bmdrv_init_devid_array(void)
+{
+	int i = 0;
+	struct bm_pcie_record *p = bm_record;
+
+	mutex_lock(&g_bm_devid_lock);
+	if (0 == bm_devid_inited) {
+		for (i = 0; i < (BM_PCIE_MAX_CHIP_NUM); i++) {
+			memset(p, 0x0, sizeof(struct bm_pcie_record));
+			p++;
+		}
+		bm_devid_inited = 1;
+	}
+	mutex_unlock(&g_bm_devid_lock);
+}
+
+int bmdrv_check_domain_bdf(int domain_bdf)
+{
+	int ret;
+
+	mutex_lock(&g_bm_devid_lock);
+	ret = bmdrv_check_domain_bdf_locked(domain_bdf);
+	mutex_unlock(&g_bm_devid_lock);
+	return ret;
+}
+
+static void bmdrv_dump_pcie_record_locked(void)
 {
 	int i = 0;
 	struct bm_pcie_record *p = bm_record;
@@ -1123,7 +1154,14 @@ void bmdrv_dump_pcie_record(void)
 	}
 }
 
-int bmdrv_alloc_dev_index(struct pci_dev *pdev)
+void bmdrv_dump_pcie_record(void)
+{
+	mutex_lock(&g_bm_devid_lock);
+	bmdrv_dump_pcie_record_locked();
+	mutex_unlock(&g_bm_devid_lock);
+}
+
+static int bmdrv_alloc_dev_index_locked(struct pci_dev *pdev)
 {
 	int dev_index = 0;
 	int i = 0;
@@ -1140,24 +1178,24 @@ int bmdrv_alloc_dev_index(struct pci_dev *pdev)
 
 	if (fn != 0) {
 		if (fn == 0x1) {
-			if (bmdrv_check_domain_bdf(domain_bdf - 0x1) < 0) {
+			if (bmdrv_check_domain_bdf_locked(domain_bdf - 0x1) < 0) {
 				pr_err("pcie root node is not ready %x\n", domain_bdf);
 				return -1;
 			}
 		}
 		if (fn == 0x2) {
-			if (bmdrv_check_domain_bdf(domain_bdf - 0x1) < 0) {
+			if (bmdrv_check_domain_bdf_locked(domain_bdf - 0x1) < 0) {
 				pr_err("pcie pre node is not ready %x\n", domain_bdf);
 				return -1;
 			}
-			if (bmdrv_check_domain_bdf(domain_bdf - 0x2) < 0) {
+			if (bmdrv_check_domain_bdf_locked(domain_bdf - 0x2) < 0) {
 				pr_err("pcie root node is not ready %x\n", domain_bdf);
 				return -1;
 			}
 		}
 	}
 
-	dev_index = bmdrv_check_domain_bdf(domain_bdf);
+	dev_index = bmdrv_check_domain_bdf_locked(domain_bdf);
 	if (dev_index >= 0)
 		return dev_index;
 
@@ -1171,8 +1209,30 @@ int bmdrv_alloc_dev_index(struct pci_dev *pdev)
 		p++;
 	}
 	pr_err("bmdrv_alloc_card_index fail, domain_bdf = 0x%x\n", domain_bdf);
-	bmdrv_dump_pcie_record();
+	bmdrv_dump_pcie_record_locked();
 	return -1;
+}
+
+int bmdrv_alloc_dev_index(struct pci_dev *pdev)
+{
+	int dev_index;
+
+	mutex_lock(&g_bm_devid_lock);
+	dev_index = bmdrv_alloc_dev_index_locked(pdev);
+	mutex_unlock(&g_bm_devid_lock);
+	return dev_index;
+}
+
+void bmdrv_free_dev_index(int dev_index)
+{
+	if (dev_index < 0 || dev_index >= BM_PCIE_MAX_CHIP_NUM)
+		return;
+
+	mutex_lock(&g_bm_devid_lock);
+	if (bm_record[dev_index].inited == 0x1 &&
+	    bm_record[dev_index].dev_index == dev_index)
+		memset(&bm_record[dev_index], 0x0, sizeof(struct bm_pcie_record));
+	mutex_unlock(&g_bm_devid_lock);
 }
 
 static int bmdrv_get_boot_loader_version(struct bm_device_info *bmdi)
@@ -1232,9 +1292,18 @@ static int bmdrv_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (dev_index < 0)
 		return -1;
 
+	if (dev_index >= MAX_CARD_NUMBER) {
+		dev_err(&pdev->dev, "dev_index %d exceeds chrdev capacity %d\n",
+			dev_index, MAX_CARD_NUMBER);
+		bmdrv_free_dev_index(dev_index);
+		return -ENOSPC;
+	}
+
 	bmdi = devm_kzalloc(&pdev->dev, sizeof(struct bm_device_info), GFP_KERNEL);
-	if (!bmdi)
+	if (!bmdi) {
+		bmdrv_free_dev_index(dev_index);
 		return -ENOMEM;
+	}
 
 	cinfo = &bmdi->cinfo;
 	bmdi->dev_index = dev_index;
@@ -1244,8 +1313,10 @@ static int bmdrv_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	bmdrv_cinfo_init(bmdi, pdev);
 
 	rc = bmdrv_pci_init(bmdi, pdev);
-	if (rc)
+	if (rc) {
+		bmdrv_free_dev_index(dev_index);
 		return rc;
+	}
 
 	bmdrv_modules_reset(bmdi);
 
@@ -1313,13 +1384,12 @@ static int bmdrv_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto err_chip_specific;
 	}
 
-	if ((dev_count == 0) && (module_init == 0)) {
+	if (bmci == NULL) {
 		rc = bmdrv_init_bmci(cinfo);
 		if (rc) {
 			dev_err(&pdev->dev, "bmci init failed!\n");
 			goto err_chip_specific;
 		}
-		module_init = 1;
 	}
 
 	rc = bmdrv_ctrl_add_dev(bmci, bmdi);
@@ -1346,7 +1416,11 @@ static int bmdrv_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto err_proc_file_init;
 	}
 
-	bmdev_register_device(bmdi);
+	rc = bmdev_register_device(bmdi);
+	if (rc) {
+		dev_err(&pdev->dev, "bmdev_register_device failed!\n");
+		goto err_proc_file_init;
+	}
 
 	// rc = bmdrv_get_boot_loader_version(bmdi);
 	// if (rc) {
@@ -1359,11 +1433,12 @@ static int bmdrv_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	return 0;
 
-err_card_init:
-	bmdrv_proc_file_deinit(bmdi);
 err_proc_file_init:
-	bm_monitor_thread_deinit(bmdi);
+	bmdrv_proc_file_deinit(bmdi);
+err_card_init:
+	bmdrv_card_deinit(bmdi);
 err_monitor_thread_init:
+	bm_monitor_thread_deinit(bmdi);
 	bmdrv_ctrl_del_dev(bmci, bmdi);
 err_ctrl_add_dev:
 	if (dev_count == 0)
@@ -1384,7 +1459,57 @@ err_hardware_init:
 	bmdrv_software_deinit(bmdi);
 err_software_init:
 	bmdrv_pci_deinit(bmdi, pdev);
+	bmdrv_free_dev_index(dev_index);
 	return rc;
+}
+
+/*
+ * 84x6 PCIe EP unload-reset sequence.
+ *
+ * Repeated insmod of this driver on the same card can fail to (re)load the
+ * C906 firmware because the EP keeps state from the previous run.  Before
+ * the BARs are unmapped, leave the card in a state that lets the next load
+ * start cleanly:
+ *
+ *   1. write PCIE_REG_TOP_LINK_HOLD (0x281003a0) = 1
+ *   2. clear PCIE_INIT_START / PCIE_DDR_INITIALIZED in PCIE_BOOT_REG (0xd0)
+ *   3. set SKIP_PCIEI in PCIE_BOOT_REG
+ *   4. set TOP_ITCM_SWITCH (0x08) bit 5
+ *   5. clear TOP_SW_RESET3 (0x300c) bit 13
+ *
+ * Step 5 is the EP reset: bit 13 is the PCIe controller/EP reset line
+ * (active-low, cleared to release it). This platform exposes no separate
+ * EP-reset API (no pci_reset_function/FLR hook and no reset-gpio for the
+ * endpoint), so the register sequence itself is the reset.
+ */
+static void bmdrv_pcie_84x6_ep_unload_reset(struct bm_device_info *bmdi)
+{
+	u32 val;
+
+	if (bmdi->cinfo.chip_id != BM_CHIP_ID_84X6)
+		return;
+
+	dev_info(bmdi->cinfo.device, "84x6 PCIe EP unload reset sequence\n");
+
+	/* 1. Hold the link (PCIE_HOLD_ARESETN). */
+	top_reg_write(bmdi, BM84X6_PCIE_TOP_LINK_HOLD_OFFSET, 1);
+
+	/* 2./3. Clear the boot handshake and ask the next boot to skip PCIe
+	 * init, as the warm-reset routine does. */
+	val = top_reg_read(bmdi, BM84X6_PCIE_BOOT_REG_OFFSET);
+	val &= ~(BM84X6_PCIE_INIT_START | BM84X6_PCIE_DDR_INITIALIZED);
+	val |= BM84X6_PCIE_BOOT_SKIP_PCIEI;
+	top_reg_write(bmdi, BM84X6_PCIE_BOOT_REG_OFFSET, val);
+
+	/* 4. ITCM switch bit 5. */
+	val = top_reg_read(bmdi, BM84X6_TOP_ITCM_SWITCH_OFFSET);
+	top_reg_write(bmdi, BM84X6_TOP_ITCM_SWITCH_OFFSET,
+		      val | BM84X6_TOP_ITCM_SWITCH_BIT5);
+
+	/* 5. Release the PCIe controller/EP reset (bit 13 is active-low). */
+	val = top_reg_read(bmdi, BM84X6_TOP_SW_RESET3_OFFSET);
+	top_reg_write(bmdi, BM84X6_TOP_SW_RESET3_OFFSET,
+		      val & ~BM84X6_TOP_SW_RESET3_PCIE_BIT13);
 }
 
 static void bmdrv_pci_remove(struct pci_dev *pdev)
@@ -1424,8 +1549,13 @@ static void bmdrv_pci_remove(struct pci_dev *pdev)
 #endif
 	// bmdrv_record_boot_loader_version(bmdi);
 	bmdev_unregister_device(bmdi);
-	bmdrv_card_deinit(bmdi);
+	/*
+	 * proc cleanup must happen before card_deinit(): the last chip frees
+	 * struct bm_card, and proc teardown still needs bmdi->bmcd to decide
+	 * whether the shared card directory can go away.
+	 */
 	bmdrv_proc_file_deinit(bmdi);
+	bmdrv_card_deinit(bmdi);
 
 #ifdef USE_RUNTIME_PM
 	pm_runtime_get_sync(cinfo->device); // FIXME
@@ -1457,10 +1587,15 @@ static void bmdrv_pci_remove(struct pci_dev *pdev)
 		bmdev_test_proc_exit(bmdi);
 	}
 
+	/* Leave the 84x6 EP in a clean state for the next insmod.  Must run
+	 * while the top BAR is still mapped, i.e. before bmdrv_pci_deinit(). */
+	bmdrv_pcie_84x6_ep_unload_reset(bmdi);
+
 	bmdrv_pci_deinit(bmdi, pdev);
 
 	kobject_del(&bmdi->kobj);
 
+	bmdrv_free_dev_index(bmdi->dev_index);
 	devm_kfree(&pdev->dev, bmdi);
 	dev_info(cinfo->device, "remove end\n");
 }
@@ -1569,6 +1704,8 @@ static int bmdrv_init(void)
 
 static void bmdrv_exit(void)
 {
+	/* Idempotent; also covers devices already hot-removed before rmmod. */
+	bmdrv_remove_bmci();
 	bmdrv_proc_deinit();
 	bmdrv_class_destroy();
 }

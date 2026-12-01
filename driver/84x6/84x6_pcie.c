@@ -16,6 +16,47 @@ static void bm84x6_pcie_config_upstream_port(struct bm_device_info *bmdi);
 static inline u64 bm84x6_ep_iatu_addr(int chip, int func, int bar);
 static void bm84x6_pcie_check_boot_from_pcie(struct bm_device_info *bmdi);
 
+/* Sliding inbound windows for the low-frequency C906 register blocks.
+ *
+ * The per-core TPU_REG / SCH_FIFO+TXP_SYS windows, TPU_SYS_REG and the TSH
+ * cfg block are only touched at insmod/rmmod/firmware-reload and by
+ * on-demand debug procs; the inference path uses the static shmem/mbox
+ * parts.  Instead of 10 static iATU entries they are served by two 64KB
+ * windows (iATU 10/11) whose targets are reprogrammed at access time by
+ * bm84x6_pcie_slide_read32()/slide_write32(), installed as per-chip callbacks
+ * in bm84x6_map_bar().  The BAR1 host offsets are packed after the shmem
+ * part 9 (parts 10/11 at 0x165000/0x175000); no static part uses iATU
+ * 10/11, and the multi-function fixed indexes 22-30 stay clear.
+ */
+#define BM84X6_SLIDE_WIN_SIZE		0x10000
+/* Packed after part 9 (shmem, ends at 0x165000); part 12 starts at 0x185000.
+ * BAR1 host offsets ascend with the iATU/part index. */
+#define BM84X6_SLIDE_WIN_A_OFFSET	0x165000
+#define BM84X6_SLIDE_WIN_B_OFFSET	0x175000
+#define BM84X6_SLIDE_WIN_A_IATU		10
+#define BM84X6_SLIDE_WIN_B_IATU		11
+
+struct bm84x6_slide_range {
+	u64 start;
+	u64 len;
+	u8 win;
+};
+
+static const struct bm84x6_slide_range bm84x6_slide_ranges[] = {
+	/* window A: per-core TPU_REG, TPU_SYS_REG, TSH cfg/done */
+	{ 0x24410000, 0x1000, 0 },	/* core0 TPU_REG */
+	{ 0x24C10000, 0x1000, 0 },	/* core1 TPU_REG */
+	{ 0x25410000, 0x1000, 0 },	/* core2 TPU_REG */
+	{ 0x25C10000, 0x1000, 0 },	/* core3 TPU_REG */
+	{ 0x26D06000, 0x3000, 0 },	/* TSH cfg/done + TPUSYS_MSG */
+	{ 0x26D09000, 0x1000, 0 },	/* TPU_SYS_REG */
+	/* window B: per-core SCH_FIFO + TXP_SYS (0xA000 each) */
+	{ 0x24500000, 0xA000, 1 },	/* core0 SCH_FIFO + TXP_SYS */
+	{ 0x24D00000, 0xA000, 1 },	/* core1 SCH_FIFO + TXP_SYS */
+	{ 0x25500000, 0xA000, 1 },	/* core2 SCH_FIFO + TXP_SYS */
+	{ 0x25D00000, 0xA000, 1 },	/* core3 SCH_FIFO + TXP_SYS */
+};
+
 static const struct bm_bar_info bm84x6_pcie_x8_0_bar_layout[] = {
     {
      .bar0_len = 0x400000,
@@ -59,26 +100,30 @@ static const struct bm_bar_info bm84x6_pcie_x8_0_bar_layout[] = {
       * mapped from dev 0x1081C00000. shmem owns the first 4KB; the
       * N*N c2c matrix lives at dev 0x1081C01000 (12KB, 8 chips=1.5KB). */
      .bar1_part_info[8] = { 0x061000, 0x004000, 0x1081C00000},
-     /* TPU_SYS_REG (gating/soft-reset ctrl): BAR1 off 0x65000 -> dev 0x26d09000 */
-     .bar1_part_info[9] = { 0x065000, 0x001000, 0x26d09000},
-     /* per-core C906 windows (start_c906): TPU_REG + SCH_FIFO/TXP_SYS(incl. RVBA) */
-     .bar1_part_info[10] = { 0x066000, 0x001000, 0x24410000}, // core0 TPU_REG
-     .bar1_part_info[11] = { 0x067000, 0x00a000, 0x24500000}, // core0 SCH_FIFO + TXP_SYS
-     .bar1_part_info[12] = { 0x071000, 0x001000, 0x24c10000}, // core1 TPU_REG
-     .bar1_part_info[13] = { 0x072000, 0x00a000, 0x24d00000}, // core1 SCH_FIFO + TXP_SYS
-     .bar1_part_info[14] = { 0x07c000, 0x001000, 0x25410000}, // core2 TPU_REG
-     .bar1_part_info[15] = { 0x07d000, 0x00a000, 0x25500000}, // core2 SCH_FIFO + TXP_SYS
-     .bar1_part_info[16] = { 0x087000, 0x001000, 0x25c10000}, // core3 TPU_REG
-     .bar1_part_info[17] = { 0x088000, 0x00a000, 0x25d00000}, // core3 SCH_FIFO + TXP_SYS
-     /* TSH cfg/done block (TSH_RST_CLK..TSH_DISABLE_CORE, TSH_HWQx_DONE_CNT,
-      * TSH_DONE, TPUSYS_MSG): BAR1 off 0x092000 -> dev 0x26d06000.
-      * iATU index == part index; 19-21 are free (18 = BAR4->C2C, 22-30 multi-function). */
-     .bar1_part_info[19] = { 0x092000, 0x003000, 0x26d06000},
-     /* host<->fw shared mem (API packages, 256*4KB): BAR1 off 0x095000 ->
-      * dev 0x1081000000 (the scalar firmware's SHM_BASE_ADDR in DDR; see
-      * TPU_84X6_SHMEM_BASE_ADDR in bm_io.h). NOT 0x24000000 - that is only
-      * the TPU LMEM alias in the C906's local view. */
-     .bar1_part_info[20] = { 0x095000, 0x100000, 0x1081000000},
+     /* iATU index == part number, and BAR1 host offsets ascend with the
+      * index.  Packed back-to-back after part 8 (ends 0x065000):
+      *   9      = host<->fw shared mem (1MB, 0x065000..0x164FFF)
+      *   10/11  = sliding windows A/B (64KB each, lazy; len 0 here so the
+      *            static pass skips them, 0x165000..0x184FFF)
+      *   12-15  = per-core scaler mbox headers (4KB each, from 0x185000)
+      *   16-21  = free; 18 = BAR4->C2C (fixed, not a part)
+      *   22-30  = multi-function fixed func1-3 windows; no static part
+      *            uses them. */
+     /* API packages, 256*4KB: dev 0x1080000000 (the scalar firmware's
+      * SHM_BASE_ADDR in DDR; see TPU_84X6_SHMEM_BASE_ADDR in bm_io.h).
+      * NOT 0x24000000 - that is only the TPU LMEM alias in the C906's
+      * local view. */
+     .bar1_part_info[9] = { 0x065000, 0x100000, TPU_84X6_SHMEM_BASE_ADDR},
+     .bar1_part_info[10] = { BM84X6_SLIDE_WIN_A_OFFSET, 0x000000, 0x00000000},
+     .bar1_part_info[11] = { BM84X6_SLIDE_WIN_B_OFFSET, 0x000000, 0x00000000},
+     /* Per-core scaler mailbox headers (struct shared_scaler_info) live at
+      * TPU_84X6_SCALER_INFO_BASE_ADDR + core*2MB, independent of the API
+      * shmem base. BAR1 is only 4MB and the mbox protocol only needs the
+      * header, so map one 4KB page per core. */
+     .bar1_part_info[12] = { 0x185000, 0x001000, TPU_84X6_SCALER_INFO_BASE_ADDR},
+     .bar1_part_info[13] = { 0x186000, 0x001000, TPU_84X6_SCALER_INFO_BASE_ADDR + 0x200000},
+     .bar1_part_info[14] = { 0x187000, 0x001000, TPU_84X6_SCALER_INFO_BASE_ADDR + 0x400000},
+     .bar1_part_info[15] = { 0x188000, 0x001000, TPU_84X6_SCALER_INFO_BASE_ADDR + 0x600000},
 
      .bar2_len = 0x4000,
      .bar2_dev_start = 0,
@@ -133,26 +178,30 @@ static const struct bm_bar_info bm84x6_pcie_x4_0_bar_layout[] = {
       * mapped from dev 0x1081C00000. shmem owns the first 4KB; the
       * N*N c2c matrix lives at dev 0x1081C01000 (12KB, 8 chips=1.5KB). */
      .bar1_part_info[8] = { 0x061000, 0x004000, 0x1081C00000},
-     /* TPU_SYS_REG (gating/soft-reset ctrl): BAR1 off 0x65000 -> dev 0x26d09000 */
-     .bar1_part_info[9] = { 0x065000, 0x001000, 0x26d09000},
-     /* per-core C906 windows (start_c906): TPU_REG + SCH_FIFO/TXP_SYS(incl. RVBA) */
-     .bar1_part_info[10] = { 0x066000, 0x001000, 0x24410000}, // core0 TPU_REG
-     .bar1_part_info[11] = { 0x067000, 0x00a000, 0x24500000}, // core0 SCH_FIFO + TXP_SYS
-     .bar1_part_info[12] = { 0x071000, 0x001000, 0x24c10000}, // core1 TPU_REG
-     .bar1_part_info[13] = { 0x072000, 0x00a000, 0x24d00000}, // core1 SCH_FIFO + TXP_SYS
-     .bar1_part_info[14] = { 0x07c000, 0x001000, 0x25410000}, // core2 TPU_REG
-     .bar1_part_info[15] = { 0x07d000, 0x00a000, 0x25500000}, // core2 SCH_FIFO + TXP_SYS
-     .bar1_part_info[16] = { 0x087000, 0x001000, 0x25c10000}, // core3 TPU_REG
-     .bar1_part_info[17] = { 0x088000, 0x00a000, 0x25d00000}, // core3 SCH_FIFO + TXP_SYS
-     /* TSH cfg/done block (TSH_RST_CLK..TSH_DISABLE_CORE, TSH_HWQx_DONE_CNT,
-      * TSH_DONE, TPUSYS_MSG): BAR1 off 0x092000 -> dev 0x26d06000.
-      * iATU index == part index; 19-21 are free (18 = BAR4->C2C, 22-30 multi-function). */
-     .bar1_part_info[19] = { 0x092000, 0x003000, 0x26d06000},
-     /* host<->fw shared mem (API packages, 256*4KB): BAR1 off 0x095000 ->
-      * dev 0x1081000000 (the scalar firmware's SHM_BASE_ADDR in DDR; see
-      * TPU_84X6_SHMEM_BASE_ADDR in bm_io.h). NOT 0x24000000 - that is only
-      * the TPU LMEM alias in the C906's local view. */
-     .bar1_part_info[20] = { 0x095000, 0x100000, 0x1081000000},
+     /* iATU index == part number, and BAR1 host offsets ascend with the
+      * index.  Packed back-to-back after part 8 (ends 0x065000):
+      *   9      = host<->fw shared mem (1MB, 0x065000..0x164FFF)
+      *   10/11  = sliding windows A/B (64KB each, lazy; len 0 here so the
+      *            static pass skips them, 0x165000..0x184FFF)
+      *   12-15  = per-core scaler mbox headers (4KB each, from 0x185000)
+      *   16-21  = free; 18 = BAR4->C2C (fixed, not a part)
+      *   22-30  = multi-function fixed func1-3 windows; no static part
+      *            uses them. */
+     /* API packages, 256*4KB: dev 0x1080000000 (the scalar firmware's
+      * SHM_BASE_ADDR in DDR; see TPU_84X6_SHMEM_BASE_ADDR in bm_io.h).
+      * NOT 0x24000000 - that is only the TPU LMEM alias in the C906's
+      * local view. */
+     .bar1_part_info[9] = { 0x065000, 0x100000, TPU_84X6_SHMEM_BASE_ADDR},
+     .bar1_part_info[10] = { BM84X6_SLIDE_WIN_A_OFFSET, 0x000000, 0x00000000},
+     .bar1_part_info[11] = { BM84X6_SLIDE_WIN_B_OFFSET, 0x000000, 0x00000000},
+     /* Per-core scaler mailbox headers (struct shared_scaler_info) live at
+      * TPU_84X6_SCALER_INFO_BASE_ADDR + core*2MB, independent of the API
+      * shmem base. BAR1 is only 4MB and the mbox protocol only needs the
+      * header, so map one 4KB page per core. */
+     .bar1_part_info[12] = { 0x185000, 0x001000, TPU_84X6_SCALER_INFO_BASE_ADDR},
+     .bar1_part_info[13] = { 0x186000, 0x001000, TPU_84X6_SCALER_INFO_BASE_ADDR + 0x200000},
+     .bar1_part_info[14] = { 0x187000, 0x001000, TPU_84X6_SCALER_INFO_BASE_ADDR + 0x400000},
+     .bar1_part_info[15] = { 0x188000, 0x001000, TPU_84X6_SCALER_INFO_BASE_ADDR + 0x600000},
 
      .bar2_len = 0x4000,
      .bar2_dev_start = 0,
@@ -291,6 +340,20 @@ void bm84x6_map_bar(struct bm_device_info *bmdi, struct pci_dev *pdev)
     /* [3] clear stale iATU entries from warm reset / reload */
     bm84x6_unmap_bar(bmdi);
 
+    /* [3b] arm the two sliding windows and install the per-chip accessors.
+     * The iATU entries themselves are programmed lazily by
+     * bm84x6_pcie_slide_read32()/write32() on the first access; ~0ULL means
+     * "no target programmed yet". */
+    spin_lock_init(&bari->slide_lock);
+    bari->slide_win[0].offset = BM84X6_SLIDE_WIN_A_OFFSET;
+    bari->slide_win[0].len = BM84X6_SLIDE_WIN_SIZE;
+    bari->slide_win[0].target = ~0ULL;
+    bari->slide_win[1].offset = BM84X6_SLIDE_WIN_B_OFFSET;
+    bari->slide_win[1].len = BM84X6_SLIDE_WIN_SIZE;
+    bari->slide_win[1].target = ~0ULL;
+    bari->slide_read32 = bm84x6_pcie_slide_read32;
+    bari->slide_write32 = bm84x6_pcie_slide_write32;
+
     atu_base_addr = bari->bar0_vaddr + BM84X6_OFFSET_PCIE_iATU;
 
     /* [4] INBOUND: BAR1 per-IP windows (SETUP layout, single inbound pass).
@@ -315,14 +378,22 @@ void bm84x6_map_bar(struct bm_device_info *bmdi, struct pci_dev *pdev)
         return;
     }
 
+    /* [5b] No static BAR1 part uses iATU 21-30 anymore: shmem and the mbox
+     * headers were moved down to indexes 9/12-15 (see the layout comment),
+     * so the multi-function fixed inbound indexes 22-30 (func1-3 BAR
+     * windows, [8] below) never collide with a static part.  The mbox
+     * windows therefore stay mapped even in multi-function mode. */
+    max_function_num = (bmdi->cinfo.mode & 0xc0) >> 6;
+
     /* [6] ob_base (depends on [5] cinfo.mode) */
     bm84x6_pcie_get_outbound_base(bmdi);
 
     /* [6b] decide whether host loads c2c/ddr fw, per trap boot_sel */
     bm84x6_pcie_check_boot_from_pcie(bmdi);
 
-    /* [7] BAR4 -> C2C (func0 only). Use iATU index 18: BAR1 parts 0..17 own
-     *     iATU 0..17; multi-function fixed indexes own 22-30.
+    /* [7] BAR4 -> C2C (func0 only). Use iATU index 18: static BAR1 parts own
+     *     0-15 (with slide windows at 10/11), 16/17/19-21 are free, and the
+     *     multi-function fixed indexes 22-30 are untouched by static parts.
      */
     c2c_us = bari->bar1_vaddr + bari->bar1_part_info[3].offset;
     if (function_num == 0) {
@@ -475,6 +546,124 @@ void bm84x6_unmap_bar(struct bm_device_info *bmdi)
         REG_WRITE32(atu_base_addr, PCIE_IB_IATU_LWR_TARGET_ADDR(index), 0);
         REG_WRITE32(atu_base_addr, PCIE_IB_IATU_UPPER_TARGET_ADDR(index), 0);
     }
+
+    /* Disarm the sliding windows: addresses from the removed static parts
+     * must not reprogram iATU after the inbound windows are torn down. */
+    bari->slide_read32 = NULL;
+    bari->slide_write32 = NULL;
+    bari->slide_win[0].len = 0;
+    bari->slide_win[1].len = 0;
+}
+
+/* Find the sliding-window range descriptor for a device address. */
+static const struct bm84x6_slide_range *
+bm84x6_slide_range_find(u64 address)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(bm84x6_slide_ranges); i++) {
+		if (address - bm84x6_slide_ranges[i].start <
+		    bm84x6_slide_ranges[i].len)
+			return &bm84x6_slide_ranges[i];
+	}
+	return NULL;
+}
+
+/* Point the window's inbound iATU entry at its 64KB-aligned target unless the
+ * cached target is already correct.  Must be called with bari->slide_lock
+ * held (irqsave): tsh_clear_irq() writes TPU_SYS_REG from hardirq context on
+ * PCIe (the INTC 83 adapter calls bmdev_tsh_irq_handler). */
+static void bm84x6_slide_program(struct bm_bar_info *bari,
+				 struct bm_slide_win *win, u32 index, u64 target)
+{
+	void __iomem *atu_base_addr;
+	u64 base_addr;
+	u64 limit_addr;
+
+	if (win->target == target)
+		return;
+
+	base_addr = bari->bar1_start + win->offset;
+	limit_addr = base_addr + win->len - 1;
+
+	atu_base_addr = bari->bar0_vaddr + BM84X6_OFFSET_PCIE_iATU;
+	REG_WRITE32(atu_base_addr, PCIE_IB_IATU_LWR_BASE_ADDR(index),
+		    (u32)base_addr);
+	REG_WRITE32(atu_base_addr, PCIE_IB_IATU_UPPER_BASE_ADDR(index),
+		    base_addr >> 32);
+	REG_WRITE32(atu_base_addr, PCIE_IB_IATU_LIMIT_ADDR(index),
+		    (u32)limit_addr);
+	REG_WRITE32(atu_base_addr, PCIE_IB_IATU_UPPR_LIMIT_ADDR(index),
+		    limit_addr >> 32);
+	REG_WRITE32(atu_base_addr, PCIE_IB_IATU_LWR_TARGET_ADDR(index),
+		    (u32)target);
+	REG_WRITE32(atu_base_addr, PCIE_IB_IATU_UPPER_TARGET_ADDR(index),
+		    target >> 32);
+	REG_WRITE32(atu_base_addr, PCIE_IB_IATU_REGION_CTRL_1(index), 0);
+	REG_WRITE32(atu_base_addr, PCIE_IB_IATU_REGION_CTRL_2(index),
+		    0x80000100);
+	/* Read back one iATU register to flush the posted writes before the
+	 * first access crosses the window. */
+	(void)REG_READ32(atu_base_addr, PCIE_IB_IATU_REGION_CTRL_2(index));
+	win->target = target;
+}
+
+/* Resolve a device address served by one of the sliding BAR1 windows and
+ * perform the access while bari->slide_lock is held, so the window cannot be
+ * retargeted between the iATU programming and the MMIO transaction.
+ *
+ * Returns false for addresses outside bm84x6_slide_ranges[] and before
+ * bm84x6_map_bar() arms the windows; the caller then falls back to the static
+ * part-table scan (and reports the address as invalid if nothing matches).
+ *
+ * The window callbacks are only installed by bm84x6_map_bar(), so 1684/1688
+ * (and SOC builds) never enter this code.
+ */
+static bool bm84x6_slide_access(struct bm_bar_info *bari, u64 address,
+				bool is_write, u32 *val)
+{
+	const struct bm84x6_slide_range *range;
+	struct bm_slide_win *win;
+	unsigned long flags;
+	void __iomem *reg;
+	u64 target;
+	u32 index;
+
+	range = bm84x6_slide_range_find(address);
+	if (!range)
+		return false;
+
+	/* Windows are armed by bm84x6_map_bar() and disarmed by
+	 * bm84x6_unmap_bar(). */
+	if (!bari->slide_win[0].len || !bari->slide_win[1].len)
+		return false;
+
+	win = &bari->slide_win[range->win];
+	index = (range->win == 0) ? BM84X6_SLIDE_WIN_A_IATU :
+				    BM84X6_SLIDE_WIN_B_IATU;
+	target = address & ~(u64)(BM84X6_SLIDE_WIN_SIZE - 1);
+	reg = bari->bar1_vaddr + win->offset +
+	      (address & (BM84X6_SLIDE_WIN_SIZE - 1));
+
+	spin_lock_irqsave(&bari->slide_lock, flags);
+	bm84x6_slide_program(bari, win, index, target);
+	if (is_write)
+		iowrite32(*val, reg);
+	else
+		*val = ioread32(reg);
+	spin_unlock_irqrestore(&bari->slide_lock, flags);
+
+	return true;
+}
+
+bool bm84x6_pcie_slide_read32(struct bm_bar_info *bari, u64 address, u32 *val)
+{
+	return bm84x6_slide_access(bari, address, false, val);
+}
+
+bool bm84x6_pcie_slide_write32(struct bm_bar_info *bari, u64 address, u32 val)
+{
+	return bm84x6_slide_access(bari, address, true, &val);
 }
 
 void bm84x6_pcie_calculate_cdma_max_payload(struct bm_device_info *bmdi)

@@ -50,24 +50,26 @@ static inline void bm1688_cdma_fab_addr_remap(struct bm_device_info *bmdi,
 #endif
 }
 
-struct xfer_info {
-	u64 cdma_xfer_status;
-	u64 cdma0_xfer_sz;
-	u64 cdma1_xfer_sz;
-	u64 cdma_send_us;
-	u64 cdma_start_us;
-	u64 cdma0_end_us;
-	u64 cdma1_end_us;
-};
-
 #if 0
 static struct class* dual_cdma_class;
 static struct device* dual_cdma_dev;
 #endif
-static struct xfer_info cdma_xfer_info;
-static DECLARE_WAIT_QUEUE_HEAD(req_waitq);
 
 #define WAIT_IRQ_COMPLETE
+
+/* dual-cdma status is per-device and shared between process context and
+ * the cdma IRQ handlers, so all read-modify-write cycles take the spinlock.
+ */
+static void bm1688_cdma_status_update(struct bm_device_info *bmdi, u64 set, u64 clear)
+{
+	struct bm_memcpy_info *memcpy_info = &bmdi->memcpy_info;
+	unsigned long flags;
+
+	spin_lock_irqsave(&memcpy_info->dual_cdma_lock, flags);
+	memcpy_info->dual_cdma_xfer.cdma_xfer_status |= set;
+	memcpy_info->dual_cdma_xfer.cdma_xfer_status &= ~clear;
+	spin_unlock_irqrestore(&memcpy_info->dual_cdma_lock, flags);
+}
 
 static void cdma0_reg_write(struct bm_device_info* bmdi, u32 reg_offset, u32 val)
 {
@@ -147,7 +149,7 @@ u32 bm1688_cdma_transfer(struct bm_device_info* bmdi, struct file* file, pbm_cdm
 
 	bm1688_timer_start(bmdi);
 	udelay(1);
-	cdma_xfer_info.cdma_xfer_status = 0;
+	bm1688_cdma_status_update(bmdi, 0, ~0ULL);
 	nv_cdma_send_us = bm1688_timer_get_time_us(bmdi);
 
 	api_pid = current->pid;
@@ -255,7 +257,7 @@ u32 bm1688_cdma_transfer(struct bm_device_info* bmdi, struct file* file, pbm_cdm
 	}
 //////////////////////cdma_setting_apply  end
 	/* Using interrupt(10s timeout) or polling for detect cmda done */
-	cdma_xfer_info.cdma_xfer_status |= CDMA0_XFER_EN;
+	bm1688_cdma_status_update(bmdi, CDMA0_XFER_EN, 0);
 	nv_cdma_start_us = bm1688_timer_get_time_us(bmdi);
 	cdma_reg_write(bmdi, CDMA_CMD_ACCP0, reg_val);
 	if (parg->intr) {
@@ -341,13 +343,18 @@ static u32 dual_cdma_reg_read(struct bm_device_info* bmdi, u32 reg_offset, u32 c
 
 static void bm1688_cdma0_irq_handler(struct bm_device_info* bmdi)
 {
-	u32 cdma_status = cdma_xfer_info.cdma_xfer_status >> 16;
+	struct bm_memcpy_info *memcpy_info = &bmdi->memcpy_info;
+	unsigned long flags;
+	u32 cdma_status;
 	u32 int_status = cdma0_reg_read(bmdi, CDMA_INT_STAT);
 	if (int_status & 0x1) {
-		cdma_xfer_info.cdma0_end_us = bm1688_timer_get_time_us(bmdi);
-		cdma_xfer_info.cdma_xfer_status |= CDMA0_XFER_DONE;
-		cdma_status ^= cdma_xfer_info.cdma_xfer_status;
-		wake_up_interruptible(&req_waitq);
+		spin_lock_irqsave(&memcpy_info->dual_cdma_lock, flags);
+		memcpy_info->dual_cdma_xfer.cdma0_end_us = bm1688_timer_get_time_us(bmdi);
+		memcpy_info->dual_cdma_xfer.cdma_xfer_status |= CDMA0_XFER_DONE;
+		cdma_status = memcpy_info->dual_cdma_xfer.cdma_xfer_status >> 16;
+		cdma_status ^= memcpy_info->dual_cdma_xfer.cdma_xfer_status;
+		spin_unlock_irqrestore(&memcpy_info->dual_cdma_lock, flags);
+		wake_up_interruptible(&memcpy_info->dual_cdma_wq);
 #ifdef WAIT_IRQ_COMPLETE
 		complete(&bmdi->memcpy_info.cdma_done0);
 #endif
@@ -358,13 +365,18 @@ static void bm1688_cdma0_irq_handler(struct bm_device_info* bmdi)
 
 static void bm1688_cdma1_irq_handler(struct bm_device_info* bmdi)
 {
-	u32 cdma_status = cdma_xfer_info.cdma_xfer_status >> 17;
+	struct bm_memcpy_info *memcpy_info = &bmdi->memcpy_info;
+	unsigned long flags;
+	u32 cdma_status;
 	u32 int_status = cdma1_reg_read(bmdi, CDMA_INT_STAT);
 	if (int_status & 0x1) {
-		cdma_xfer_info.cdma1_end_us = bm1688_timer_get_time_us(bmdi);
-		cdma_xfer_info.cdma_xfer_status |= CDMA1_XFER_DONE;
-		cdma_status ^= cdma_xfer_info.cdma_xfer_status;
-		wake_up_interruptible(&req_waitq);
+		spin_lock_irqsave(&memcpy_info->dual_cdma_lock, flags);
+		memcpy_info->dual_cdma_xfer.cdma1_end_us = bm1688_timer_get_time_us(bmdi);
+		memcpy_info->dual_cdma_xfer.cdma_xfer_status |= CDMA1_XFER_DONE;
+		cdma_status = memcpy_info->dual_cdma_xfer.cdma_xfer_status >> 17;
+		cdma_status ^= memcpy_info->dual_cdma_xfer.cdma_xfer_status;
+		spin_unlock_irqrestore(&memcpy_info->dual_cdma_lock, flags);
+		wake_up_interruptible(&memcpy_info->dual_cdma_wq);
 #ifdef WAIT_IRQ_COMPLETE
 		complete(&bmdi->memcpy_info.cdma_done1);
 #endif
@@ -373,13 +385,19 @@ static void bm1688_cdma1_irq_handler(struct bm_device_info* bmdi)
 	pr_debug("cdma1 interrupt 0x%x\n", int_status);
 }
 
+/* TODO: the dual-cdma char device is not registered (see the #if 0 block in
+ * bm1688_dual_cdma_init()). When it is re-enabled, derive the per-device
+ * state from file->private_data and set it in open().
+ */
+#if 0
 static ssize_t bm1688_dual_cdma_read(struct file* filp, char __user* buff, size_t count, loff_t* offp)
 {
+	struct bm_device_info *bmdi = filp->private_data;
 	int ret = 0;
 	if (count != 1)
 		return -EINVAL;
 
-	ret = copy_to_user(buff, &cdma_xfer_info, sizeof(struct xfer_info));
+	ret = copy_to_user(buff, &bmdi->memcpy_info.dual_cdma_xfer, sizeof(struct xfer_info));
 	if (ret)
 		PR_TRACE("copy error\n");
 	return count;
@@ -399,14 +417,16 @@ static int bm1688_dual_cdma_close(struct inode* inode, struct file* file)
 
 static unsigned int bm1688_dual_cdma_poll(struct file* file, poll_table* wait)
 {
+	struct bm_device_info *bmdi = file->private_data;
 	unsigned int mask = 0;
 
-	poll_wait(file, &req_waitq, wait);
+	poll_wait(file, &bmdi->memcpy_info.dual_cdma_wq, wait);
 
-	mask = cdma_xfer_info.cdma_xfer_status;
+	mask = bmdi->memcpy_info.dual_cdma_xfer.cdma_xfer_status;
 
 	return mask;
 }
+#endif
 
 static void dual_cdma_lock(struct bm_device_info *bmdi, u32 cdma)
 {
@@ -440,6 +460,7 @@ static void dual_cdma_unlock(struct bm_device_info *bmdi, u32 cdma)
 	}
 }
 
+#if 0
 static const struct file_operations bm1688_dual_cdma_fops = {
 	.owner = THIS_MODULE,
 	.open = bm1688_dual_cdma_open,
@@ -449,9 +470,12 @@ static const struct file_operations bm1688_dual_cdma_fops = {
 	.release = bm1688_dual_cdma_close,
 	.poll = bm1688_dual_cdma_poll,
 };
+#endif
 
 int bm1688_dual_cdma_init(struct bm_device_info* bmdi)
 {
+	init_waitqueue_head(&bmdi->memcpy_info.dual_cdma_wq);
+
 #if 0
 	int ret;
 
@@ -604,7 +628,7 @@ static int cdma_setting_apply(struct bm_device_info *bmdi, pbm_cdma_arg parg, u3
 	u32 reg_val = 0;
 	u32 cdma_max_payload = 0;
 	u32 timeout_ms = bmdi->cinfo.delay_ms;
-	u32 timeout = timeout_ms * 1000;
+	unsigned long deadline;
 
 	/*Enable CDMA & interrupt*/
 	reg_val = dual_cdma_reg_read(bmdi, CDMA_CHL_CTRL, cdma);
@@ -625,18 +649,16 @@ static int cdma_setting_apply(struct bm_device_info *bmdi, pbm_cdma_arg parg, u3
 
 	dual_cdma_reg_write(bmdi, CDMA_MAX_PAYLOAD, cdma_max_payload, cdma);
 
-	// Check cdma's FIFO status.
-	timeout = timeout_ms * 1000;
+	deadline = jiffies + msecs_to_jiffies(timeout_ms);
 	while (cdma_reg_read(bmdi, CDMA_CMD_FIFO_STAT) > 7) {
-		udelay(1);
-		if (--timeout == 0) {
+		if (time_after(jiffies, deadline)) {
 			pr_err("cdma fifo_stat timeout\n");
 			if (lock_cdma)
 				dual_cdma_unlock(bmdi, cdma);
 			return -EBUSY;
 		}
+		usleep_range(100, 200);
 	}
-	PR_TRACE("CDMA fifo wait %dus\n", timeout_ms * 1000 - timeout);
 
 	/* clear rf_des_int_mask */
 	reg_val = dual_cdma_reg_read(bmdi, CDMA_INT_MASK, cdma);
@@ -709,11 +731,13 @@ static int get_cdma_id(struct bm_device_info *bmdi)
 		return 0;
 }
 
-static void cdma_reset_status(int cdma_id)
+static void cdma_reset_status(struct bm_device_info *bmdi, int cdma_id)
 {
-	cdma_xfer_info.cdma_xfer_status &= ~(1<<(0+cdma_id));
-	cdma_xfer_info.cdma_xfer_status &= ~(1<<(2+cdma_id));
-	cdma_xfer_info.cdma_xfer_status &= ~(1<<(16+cdma_id));
+	u64 clear = (1 << (0 + cdma_id)) |
+		    (1 << (2 + cdma_id)) |
+		    (1 << (16 + cdma_id));
+
+	bm1688_cdma_status_update(bmdi, 0, clear);
 }
 
 // only for bandwidth test
@@ -722,6 +746,7 @@ u32 bm1688_dual_cdma_transfer_for_test(struct bm_device_info *bmdi, struct file 
 {
 	struct bm_handle_info *h_info = NULL;
 	struct bm_memcpy_info *memcpy_info = &bmdi->memcpy_info;
+	unsigned long flags;
 	u32 timeout_ms = bmdi->cinfo.delay_ms;
 	u32 reg_val = 0;
 	u32 count = 3000;
@@ -735,9 +760,9 @@ u32 bm1688_dual_cdma_transfer_for_test(struct bm_device_info *bmdi, struct file 
 
 	bm1688_timer_start(bmdi);
 	udelay(1); //for timer stable
-	cdma_xfer_info.cdma_xfer_status = 0;
+	bm1688_cdma_status_update(bmdi, 0, ~0ULL);
 	printk("cdma dual transfer enter\n");
-	cdma_xfer_info.cdma_send_us = bm1688_timer_get_time_us(bmdi);
+	memcpy_info->dual_cdma_xfer.cdma_send_us = bm1688_timer_get_time_us(bmdi);
 #ifndef SOC_MODE
 	if (bmdi->cinfo.platform == PALLADIUM)
 		timeout_ms *= PALLADIUM_CLK_RATIO;
@@ -753,21 +778,21 @@ u32 bm1688_dual_cdma_transfer_for_test(struct bm_device_info *bmdi, struct file 
 
 	if (parg0 != NULL) {
 		cdma_setting_apply_for_test(bmdi, parg0, &reg_accp0_0, 0);
-		cdma_xfer_info.cdma_xfer_status |= CDMA0_XFER_EN;
+		bm1688_cdma_status_update(bmdi, CDMA0_XFER_EN, 0);
 		if (!parg0->intr)
 			wait_bit |= CDMA0_WAIT_BIT;
-		cdma_xfer_info.cdma0_xfer_sz = parg0->size;
+		memcpy_info->dual_cdma_xfer.cdma0_xfer_sz = parg0->size;
 	}
 
 	if (parg1 != NULL) {
-		cdma_xfer_info.cdma_xfer_status |= CDMA1_XFER_EN;
+		bm1688_cdma_status_update(bmdi, CDMA1_XFER_EN, 0);
 		cdma_setting_apply_for_test(bmdi, parg1, &reg_accp0_1, 1);
 		if (!parg1->intr)
 			wait_bit |= CDMA1_WAIT_BIT;
-		cdma_xfer_info.cdma1_xfer_sz = parg1->size;
+		memcpy_info->dual_cdma_xfer.cdma1_xfer_sz = parg1->size;
 	}
 
-	cdma_xfer_info.cdma_start_us = bm1688_timer_get_time_us(bmdi);
+	memcpy_info->dual_cdma_xfer.cdma_start_us = bm1688_timer_get_time_us(bmdi);
 	cdma0_reg_write(bmdi, CDMA_CMD_ACCP0, reg_accp0_0);
 	cdma1_reg_write(bmdi, CDMA_CMD_ACCP0, reg_accp0_1);
 
@@ -790,18 +815,22 @@ u32 bm1688_dual_cdma_transfer_for_test(struct bm_device_info *bmdi, struct file 
 			return -EBUSY;
 		}
 		if ((wait_bit & CDMA0_WAIT_BIT) && (cdma0_reg_read(bmdi, CDMA_INT_STAT) & 0x01)) {
-			cdma_xfer_info.cdma0_end_us = bm1688_timer_get_time_us(bmdi);
-			cdma_xfer_info.cdma_xfer_status |= CDMA0_XFER_DONE;
-			wake_up_interruptible(&req_waitq);
+			spin_lock_irqsave(&memcpy_info->dual_cdma_lock, flags);
+			memcpy_info->dual_cdma_xfer.cdma0_end_us = bm1688_timer_get_time_us(bmdi);
+			memcpy_info->dual_cdma_xfer.cdma_xfer_status |= CDMA0_XFER_DONE;
+			spin_unlock_irqrestore(&memcpy_info->dual_cdma_lock, flags);
+			wake_up_interruptible(&memcpy_info->dual_cdma_wq);
 			reg_val = cdma0_reg_read(bmdi, CDMA_INT_STAT);
 			reg_val |= 0x01;
 			cdma0_reg_write(bmdi, CDMA_INT_STAT, reg_val);
 			wait_bit &= ~CDMA0_WAIT_BIT;
 		}
 		if ((wait_bit & CDMA1_WAIT_BIT) && (cdma1_reg_read(bmdi, CDMA_INT_STAT) & 0x01)) {
-			cdma_xfer_info.cdma1_end_us = bm1688_timer_get_time_us(bmdi);
-			cdma_xfer_info.cdma_xfer_status |= CDMA1_XFER_DONE;
-			wake_up_interruptible(&req_waitq);
+			spin_lock_irqsave(&memcpy_info->dual_cdma_lock, flags);
+			memcpy_info->dual_cdma_xfer.cdma1_end_us = bm1688_timer_get_time_us(bmdi);
+			memcpy_info->dual_cdma_xfer.cdma_xfer_status |= CDMA1_XFER_DONE;
+			spin_unlock_irqrestore(&memcpy_info->dual_cdma_lock, flags);
+			wake_up_interruptible(&memcpy_info->dual_cdma_wq);
 			reg_val = cdma1_reg_read(bmdi, CDMA_INT_STAT);
 			reg_val |= 0x01;
 			cdma1_reg_write(bmdi, CDMA_INT_STAT, reg_val);
@@ -843,8 +872,8 @@ static int bm1688_single_cdma_transfer(struct bm_device_info *bmdi, struct file 
 	bm1688_timer_start(bmdi);
 	udelay(1); //for timer stable
 	pr_debug("cdma %d transfer enter\n", cdma_id);
-	cdma_reset_status(cdma_id);
-	cdma_xfer_info.cdma_send_us = bm1688_timer_get_time_us(bmdi);
+	cdma_reset_status(bmdi, cdma_id);
+	memcpy_info->dual_cdma_xfer.cdma_send_us = bm1688_timer_get_time_us(bmdi);
 
 	if (bmdi->cinfo.platform == PALLADIUM)
 		timeout_ms *= PALLADIUM_CLK_RATIO;
@@ -885,12 +914,14 @@ static int bm1688_single_cdma_transfer(struct bm_device_info *bmdi, struct file 
 	}
 
 	ret = cdma_setting_apply(bmdi, parg, &reg_accp0, cdma_id, lock_cdma);
+	if (ret)
+		return ret;
 	switch (cdma_id) {
 	case 0:
-		cdma_xfer_info.cdma_xfer_status |= CDMA0_XFER_EN;
+		bm1688_cdma_status_update(bmdi, CDMA0_XFER_EN, 0);
 		break;
 	case 1:
-		cdma_xfer_info.cdma_xfer_status |= CDMA1_XFER_EN;
+		bm1688_cdma_status_update(bmdi, CDMA1_XFER_EN, 0);
 		break;
 	default:
 		pr_err("[bm_driver %s]line %d: got cdma_id:%d,but we only have cdma0 and cdma1\n",
@@ -898,6 +929,10 @@ static int bm1688_single_cdma_transfer(struct bm_device_info *bmdi, struct file 
 		break;
 	}
 	nv_cdma_start_us = bm1688_timer_get_time_us(bmdi);
+	if (cdma_id == 0)
+		reinit_completion(&memcpy_info->cdma_done0);
+	else if (cdma_id == 1)
+		reinit_completion(&memcpy_info->cdma_done1);
 	dual_cdma_reg_write(bmdi, CDMA_CMD_ACCP0, reg_accp0, cdma_id);
 	if (parg->intr) {
 		PR_TRACE("wait cdma\n");

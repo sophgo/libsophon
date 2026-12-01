@@ -119,11 +119,7 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/
         FILES_MATCHING
             PATTERN "*.hpp"
             PATTERN "*.h")
-# libbm1688_kernel_module.so is installed by libsophav/bmcv — bmlib must not ship a competing copy.
-install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../driver/libfirmware_core.so
-        DESTINATION lib/tpu_module/
-        PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
-        COMPONENT libsophon)
+
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/example/c2c_topology/chip0.ini
         DESTINATION data/c2c
         COMPONENT libsophon

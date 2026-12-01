@@ -16,6 +16,7 @@
 #include "bm1684_clkrst.h"
 #include "bm1688_clkrst.h"
 #include "bm_debug.h"
+#include "bm_card.h"
 #include "version.h"
 #ifndef SOC_MODE
 #include <linux/pci.h>
@@ -33,7 +34,15 @@
 static struct proc_dir_entry *bmsophon_proc_dir;
 static struct proc_dir_entry *bmsophon_card_num;
 static struct proc_dir_entry *bmsophon_chip_num;
+static struct proc_dir_entry *bmsophon_dump_bitstream;
+static struct proc_dir_entry *bmsophon_driver_version;
+static int jpeg_dump_bitstream;
 static char debug_node_name[] = "bmsophon";
+#ifndef SOC_MODE
+/* Serializes card/chip proc file creation and teardown. */
+static DEFINE_MUTEX(bmdrv_card_proc_lock);
+#endif
+extern const struct BM_PROC_FILE_OPS bmdrv_driver_version_file_ops;
 extern struct bm_ctrl_info *bmci;
 extern int dev_count;
 extern char release_date[];
@@ -482,6 +491,52 @@ static const struct BM_PROC_FILE_OPS bmdrv_chip_nums_file_ops = {
 	BM_PROC_RELEASE	= single_release,
 };
 
+int bm_jpeg_dump_bitstream_enabled(void)
+{
+	return jpeg_dump_bitstream;
+}
+
+static int bmdrv_dump_bitstream_proc_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%d\n", jpeg_dump_bitstream);
+	seq_puts(m, "echo 0 disable, echo 1 dump jpeg bitstream on decode failure\n");
+	return 0;
+}
+
+static int bmdrv_dump_bitstream_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, bmdrv_dump_bitstream_proc_show, NULL);
+}
+
+static ssize_t bmdrv_dump_bitstream_proc_write(struct file *file,
+	const char __user *ubuf, size_t count, loff_t *ppos)
+{
+	char buf[8];
+	size_t len = min_t(size_t, count, sizeof(buf) - 1);
+
+	if (!count)
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+	if (buf[0] == '1')
+		jpeg_dump_bitstream = 1;
+	else if (buf[0] == '0')
+		jpeg_dump_bitstream = 0;
+	else
+		return -EINVAL;
+	return count;
+}
+
+static const struct BM_PROC_FILE_OPS bmdrv_dump_bitstream_file_ops = {
+	BM_PROC_OWNER(THIS_MODULE)
+	BM_PROC_OPEN		= bmdrv_dump_bitstream_proc_open,
+	BM_PROC_READ		= seq_read,
+	BM_PROC_WRITE		= bmdrv_dump_bitstream_proc_write,
+	BM_PROC_LLSEEK		= seq_lseek,
+	BM_PROC_RELEASE		= single_release,
+};
+
 int bmdrv_proc_init(void)
 {
 	bmsophon_proc_dir = proc_mkdir(debug_node_name, NULL);
@@ -498,14 +553,39 @@ int bmdrv_proc_init(void)
 		proc_remove(bmsophon_chip_num);
 		return -ENOMEM;
 	}
+	bmsophon_dump_bitstream = proc_create("dump_bitstream", 0644, bmsophon_proc_dir,
+		&bmdrv_dump_bitstream_file_ops);
+	if (!bmsophon_dump_bitstream) {
+		proc_remove(bmsophon_chip_num);
+		proc_remove(bmsophon_card_num);
+		proc_remove(bmsophon_proc_dir);
+		return -ENOMEM;
+	}
+
+	/*
+	 * driver_version is module-wide state; create it once at module init so
+	 * a per-device remove can never delete it while other devices remain.
+	 */
+	bmsophon_driver_version = proc_create("driver_version", 0444,
+		bmsophon_proc_dir, &bmdrv_driver_version_file_ops);
+	if (!bmsophon_driver_version) {
+		proc_remove(bmsophon_dump_bitstream);
+		proc_remove(bmsophon_chip_num);
+		proc_remove(bmsophon_card_num);
+		proc_remove(bmsophon_proc_dir);
+		return -ENOMEM;
+	}
 
 	return 0;
 }
 
 void bmdrv_proc_deinit(void)
 {
+	proc_remove(bmsophon_driver_version);
+	bmsophon_driver_version = NULL;
 	proc_remove(bmsophon_card_num);
 	proc_remove(bmsophon_chip_num);
+	proc_remove(bmsophon_dump_bitstream);
 	proc_remove(bmsophon_proc_dir);
 }
 
@@ -573,6 +653,33 @@ static int bmdrv_mode_proc_open(struct inode *inode, struct file *file)
 static const struct BM_PROC_FILE_OPS bmdrv_mode_file_ops = {
 	BM_PROC_OWNER(THIS_MODULE)
 	BM_PROC_OPEN		= bmdrv_mode_proc_open,
+	BM_PROC_READ		= seq_read,
+	BM_PROC_LLSEEK		= seq_lseek,
+	BM_PROC_RELEASE	= single_release,
+};
+
+/*
+ * driver_version is module-wide state and is created by bmdrv_proc_init(),
+ * which is common code; keep the definition outside the PCIe-only block so
+ * the SOC_MODE build links as well.
+ */
+static int bmdrv_driver_version_proc_show(struct seq_file *m, void *v)
+{
+	/* Module-wide node, deliberately not tied to any bm_device_info. */
+	seq_printf(m, "release version:%d.%d.%d", BM_CHIP_VERSION,
+		BM_MAJOR_VERSION, BM_MINOR_VERSION);
+	seq_printf(m,"   release date: %s\n", BUILD_DATE);
+	return 0;
+}
+
+static int bmdrv_driver_version_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, bmdrv_driver_version_proc_show, PDE_DATA(inode));
+}
+
+const struct BM_PROC_FILE_OPS bmdrv_driver_version_file_ops = {
+	BM_PROC_OWNER(THIS_MODULE)
+	BM_PROC_OPEN		= bmdrv_driver_version_proc_open,
 	BM_PROC_READ		= seq_read,
 	BM_PROC_LLSEEK		= seq_lseek,
 	BM_PROC_RELEASE	= single_release,
@@ -1854,37 +1961,6 @@ static const struct BM_PROC_FILE_OPS bmdrv_clk_file_ops = {
 	BM_PROC_RELEASE	= single_release,
 };
 
-static int bmdrv_driver_version_proc_show(struct seq_file *m, void *v)
-{
-	struct bm_device_info *bmdi = m->private;
-
-	if (bmdi->cinfo.chip_id == BM1684_DEVICE_ID) {
-		seq_printf(m, "release version:%d.%d.%d", BM_CHIP_VERSION,
-			BM_MAJOR_VERSION, BM_MINOR_VERSION);
-		seq_printf(m,"   release date: %s\n", BUILD_DATE);
-	} else if (bmdi->cinfo.chip_id == BM1684X_DEVICE_ID) {
-		seq_printf(m, "release version:%d.%d.%d", BM_CHIP_VERSION,
-			BM_MAJOR_VERSION, BM_MINOR_VERSION);
-		seq_printf(m,"   release date: %s\n", BUILD_DATE);
-	} else {
-		seq_printf(m, "1682 not support\n");
-	}
-	return 0;
-}
-
-static int bmdrv_driver_version_proc_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, bmdrv_driver_version_proc_show, PDE_DATA(inode));
-}
-
-static const struct BM_PROC_FILE_OPS bmdrv_driver_version_file_ops = {
-	BM_PROC_OWNER(THIS_MODULE)
-	BM_PROC_OPEN		= bmdrv_driver_version_proc_open,
-	BM_PROC_READ		= seq_read,
-	BM_PROC_LLSEEK		= seq_lseek,
-	BM_PROC_RELEASE	= single_release,
-};
-
 static int bmdrv_versions_proc_show(struct seq_file *m, void *v)
 {
 	struct bm_device_info *bmdi = m->private;
@@ -2431,15 +2507,19 @@ int bmdrv_proc_file_init(struct bm_device_info *bmdi)
 #ifndef SOC_MODE
 	char card_name[MAX_NAMELEN];
 	char name[MAX_NAMELEN];
-	if (bmdi->dev_index == 0) {
-		proc_create_data("driver_version", 0444, bmsophon_proc_dir, &bmdrv_driver_version_file_ops,
-											(void *)bmdi);
+	mutex_lock(&bmdrv_card_proc_lock);
+	if (bmdi->bmcd == NULL) {
+		mutex_unlock(&bmdrv_card_proc_lock);
+		return -ENODEV;
 	}
-	if (bmdi->bmcd->dev_start_index == bmdi->dev_index) {
+	if (bmdi->bmcd->card_proc_dir == NULL) {
 		sprintf(card_name, "card%d", bmdi->bmcd->card_index);
 		bmdi->card_proc_dir = proc_mkdir(card_name, bmsophon_proc_dir);
-		if (!bmdi->card_proc_dir)
+		if (!bmdi->card_proc_dir) {
+			mutex_unlock(&bmdrv_card_proc_lock);
 			return -ENOMEM;
+		}
+		bmdi->bmcd->card_proc_dir = bmdi->card_proc_dir;
 		proc_create_data("chipid", 0444, bmdi->card_proc_dir, &bmdrv_chipid_file_ops,
 			(void *)bmdi);
 		proc_create_data("mode", 0444, bmdi->card_proc_dir, &bmdrv_mode_file_ops,
@@ -2475,10 +2555,14 @@ int bmdrv_proc_file_init(struct bm_device_info *bmdi)
 			(void *)bmdi);
 		}
 	}
+	bmdi->card_proc_dir = bmdi->bmcd->card_proc_dir;
 	sprintf(name, "bmsophon%d", bmdi->dev_index);
-	bmdi->proc_dir = proc_mkdir(name, bmdi->bmcd->first_probe_bmdi->card_proc_dir);
-	if (!bmdi->proc_dir)
+	bmdi->proc_dir = proc_mkdir(name, bmdi->card_proc_dir);
+	if (!bmdi->proc_dir) {
+		mutex_unlock(&bmdrv_card_proc_lock);
 		return -ENOMEM;
+	}
+	mutex_unlock(&bmdrv_card_proc_lock);
 	proc_create_data("tpuid", 0444, bmdi->proc_dir, &bmdrv_tpuid_file_ops,
 		(void *)bmdi);
 	proc_create_data("dbdf", 0444, bmdi->proc_dir, &bmdrv_dbdf_file_ops,
@@ -2573,11 +2657,9 @@ int bmdrv_proc_file_init(struct bm_device_info *bmdi)
 	return 0;
 }
 
-void bmdrv_proc_file_deinit(struct bm_device_info *bmdi)
-{
 #ifndef SOC_MODE
-	static struct proc_dir_entry *bmsophon_card_proc_dir;
-
+static void bmdrv_chip_proc_remove(struct bm_device_info *bmdi)
+{
 	remove_proc_entry("tpuid", bmdi->proc_dir);
 
 	remove_proc_entry("dbdf", bmdi->proc_dir);
@@ -2624,33 +2706,89 @@ void bmdrv_proc_file_deinit(struct bm_device_info *bmdi)
 	vpss_proc_remove(bmdi->proc_dir, &bmdi->vppdrvctx.vpss_dev);
 #endif
 	proc_remove(bmdi->proc_dir);
-	if (bmdi->dev_index == bmdi->bmcd->dev_start_index) {
-		bmsophon_card_proc_dir = bmdi->card_proc_dir;
-		remove_proc_entry("chipid", bmsophon_card_proc_dir);
-		remove_proc_entry("mode", bmsophon_card_proc_dir);
-		remove_proc_entry("chip_num_on_card", bmsophon_card_proc_dir);
+}
 
-		remove_proc_entry("tpu_minclk", bmsophon_card_proc_dir);
-		remove_proc_entry("tpu_maxclk", bmsophon_card_proc_dir);
-		remove_proc_entry("maxboardp", bmsophon_card_proc_dir);
-		remove_proc_entry("fan_speed", bmsophon_card_proc_dir);
-		remove_proc_entry("board_power", bmsophon_card_proc_dir);
-		remove_proc_entry("board_temp", bmsophon_card_proc_dir);
-		remove_proc_entry("sn", bmsophon_card_proc_dir);
-		remove_proc_entry("board_type", bmsophon_card_proc_dir);
-		remove_proc_entry("board_version", bmsophon_card_proc_dir);
-		remove_proc_entry("versions", bmsophon_card_proc_dir);
-		remove_proc_entry("pcb_version", bmsophon_card_proc_dir);
-		remove_proc_entry("bom_version", bmsophon_card_proc_dir);
-		if (bmdi->bmcd->chip_num == 8) {
-			remove_proc_entry("mcu_version", bmsophon_card_proc_dir);
-		}
+void bmdrv_proc_file_deinit(struct bm_device_info *bmdi)
+{
+	struct proc_dir_entry *card_proc_dir;
+	struct bm_card *bmcd;
+	int live = 0;
 
-		proc_remove(bmsophon_card_proc_dir);
+	mutex_lock(&bmdrv_card_proc_lock);
+
+	if (bmdi->proc_dir) {
+		bmdrv_chip_proc_remove(bmdi);
+		bmdi->proc_dir = NULL;
 	}
-	if (bmdi->dev_index == 0)
-		remove_proc_entry("driver_version", bmsophon_proc_dir);
+
+	/*
+	 * Use the per-chip copy of the card directory; bmdi->bmcd may already be
+	 * gone on some teardown paths, so never rely on it for the pointer.
+	 */
+	card_proc_dir = bmdi->card_proc_dir;
+	bmdi->card_proc_dir = NULL;
+	bmcd = bmdi->bmcd;
+	if (card_proc_dir != NULL) {
+		/*
+		 * This function runs before bmdrv_card_deinit(), so the current
+		 * chip is still counted as live: live == 1 means it is the last
+		 * chip of the card and the shared directory can be removed.
+		 */
+		if (bmcd != NULL)
+			live = bmdrv_card_live_chip_num(bmcd);
+		if (live == 1) {
+			bmdrv_card_proc_deinit(bmcd);
+		} else if (live > 1) {
+			/*
+			 * TODO: the card-level entries still carry this chip's
+			 * bmdi as private data. Rebind them to
+			 * bmcd->first_probe_bmdi while other chips remain.
+			 */
+		}
+	}
+	/* driver_version is module-owned; bmdrv_proc_deinit() removes it. */
+	mutex_unlock(&bmdrv_card_proc_lock);
+}
 #endif
+
+/*
+ * Remove the shared card proc directory. Called either by the last chip's
+ * proc_file_deinit (normal case) or by bmdrv_card_deinit() when concurrent
+ * chip removals raced past the live-count check in proc teardown. No locking
+ * here: callers serialize either on bmdrv_card_proc_lock or on the card lock
+ * and the card is unreachable to new chips once it is being freed.
+ */
+void bmdrv_card_proc_deinit(struct bm_card *bmcd)
+{
+	struct proc_dir_entry *dir;
+
+	if (bmcd == NULL)
+		return;
+	dir = bmcd->card_proc_dir;
+	if (dir == NULL)
+		return;
+
+	remove_proc_entry("chipid", dir);
+	remove_proc_entry("mode", dir);
+	remove_proc_entry("chip_num_on_card", dir);
+
+	remove_proc_entry("tpu_minclk", dir);
+	remove_proc_entry("tpu_maxclk", dir);
+	remove_proc_entry("maxboardp", dir);
+	remove_proc_entry("fan_speed", dir);
+	remove_proc_entry("board_power", dir);
+	remove_proc_entry("board_temp", dir);
+	remove_proc_entry("sn", dir);
+	remove_proc_entry("board_type", dir);
+	remove_proc_entry("board_version", dir);
+	remove_proc_entry("versions", dir);
+	remove_proc_entry("pcb_version", dir);
+	remove_proc_entry("bom_version", dir);
+	if (bmcd->chip_num == 8)
+		remove_proc_entry("mcu_version", dir);
+
+	proc_remove(dir);
+	bmcd->card_proc_dir = NULL;
 }
 
 #undef MAX_NAMELEN

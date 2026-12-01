@@ -2,9 +2,11 @@
 #define __VDEC_H__
 
 #include <linux/defines.h>
+#include "platform.h"
 
 #define DISPLAY_QUEUE_SIZE 32
 #define MAX_VDEC_FRM_NUM 32
+#define MAX_VDEC_CHN_TOTAL (VDEC_MAX_CHN_NUM * MAX_NUM_SOPHON_SOC)
 
 #define MAX_DEC_PIC_WIDTH               4096
 #define MAX_DEC_PIC_HEIGHT              2304
@@ -101,7 +103,7 @@ typedef struct _vdec_chn_context {
 } vdec_chn_context;
 
 typedef struct _vdec_context {
-    vdec_chn_context *chn_handle[VDEC_MAX_CHN_NUM];
+    vdec_chn_context *chn_handle[MAX_VDEC_CHN_TOTAL];
     vdec_mod_param_s g_stModParam;
 } vdec_context;
 

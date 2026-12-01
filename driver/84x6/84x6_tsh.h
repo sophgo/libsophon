@@ -296,6 +296,7 @@ struct test_cfg {
 int tsh_get_irq_hwq_index(void);
 
 int tsh_init(struct bm_device_info *bmdi, struct tsh_config *cfg);
+void bm84x6_tpufifo_enable(struct bm_device_info *bmdi);
 int tsh_setmode(en_tsh_mode mode);
 en_tsh_mode tsh_getmode(struct bm_device_info *bmdi);
 int tsh_get_active_queue_mask(struct bm_device_info *bmdi);

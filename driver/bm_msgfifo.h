@@ -16,6 +16,8 @@
 
 struct bm_device_info;
 int bmdev_msgfifo_add_pointer(struct bm_device_info *bmdi, u32 cur_pointer, int val);
+void bmdev_msgfifo_reset_core(struct bm_device_info *bmdi, int core, u32 channel);
+void bmdev_msgfifo_reset_pointers(struct bm_device_info *bmdi);
 int bmdev_copy_to_msgfifo(struct bm_device_info *bmdi, bm_kapi_header_t *api_header_p, bm_api_t *p_bm_api, bm_kapi_opt_header_t *api_opt_header_p, u32 channel, bool api_from_userspace);
 int bmdev_invalidate_pending_apis(struct bm_device_info *bmdi, struct bm_handle_info *h_info, int core_id);
 bool bmdev_msgfifo_empty(struct bm_device_info *bmdi, u32 channel, int core_id);

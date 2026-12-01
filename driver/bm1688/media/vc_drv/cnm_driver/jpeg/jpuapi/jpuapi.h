@@ -737,6 +737,7 @@ Operation was done successfully, which means the JPU has been reset successfully
 @endverbatim
 */
     JpgRet JPU_SWReset(int core_idx, JpgHandle handle);
+    JpgRet JPU_SWResetAndStart(int core_idx);
     void JPU_SWTopReset(int core_idx);
 
     // function for decode

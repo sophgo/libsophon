@@ -243,12 +243,50 @@ void bmdrv_msg_irq_handler_cpu(struct bm_device_info *bmdi)
 int bmdev_msgfifo_add_pointer(struct bm_device_info *bmdi, u32 cur_pointer, int val)
 {
 	u32 max_len = bmdi->cinfo.share_mem_size / BM_MSGFIFO_CHANNEL_NUM;
-	int new_pointer = 0;
+	u32 cur;
+	u32 add;
 
-	new_pointer = cur_pointer + val;
-	if (new_pointer >= max_len)
-		new_pointer -= max_len;
-	return new_pointer;
+	if (max_len == 0)
+		return 0;
+	cur = cur_pointer % max_len;
+	if (val <= 0)
+		return cur;
+	add = (u32)val % max_len;
+	return (cur + add) % max_len;
+}
+
+void bmdev_msgfifo_reset_core(struct bm_device_info *bmdi, int core, u32 channel)
+{
+	if (core < 0 || core >= BM_MAX_CORE_NUM || channel >= BM_MSGFIFO_CHANNEL_NUM)
+		return;
+	bmdi->api_info[core][channel].sw_rp = 0;
+	if (bmdi->cinfo.chip_id != BM_CHIP_ID_1688)
+		return;
+	if (channel == BM_MSGFIFO_CHANNEL_XPU) {
+		gp_reg_write_idx(bmdi, GP_REG_MESSAGE_WP_CHANNEL_XPU, 0, core);
+		gp_reg_write_idx(bmdi, GP_REG_MESSAGE_RP_CHANNEL_XPU, 0, core);
+	} else if (core == 0) {
+		gp_reg_write_enh(bmdi, GP_REG_MESSAGE_WP_CHANNEL_CPU, 0);
+		gp_reg_write_enh(bmdi, GP_REG_MESSAGE_RP_CHANNEL_CPU, 0);
+	}
+}
+
+void bmdev_msgfifo_reset_pointers(struct bm_device_info *bmdi)
+{
+	int core;
+	int core_num = bmdi->cinfo.tpu_core_num;
+	u32 channel;
+
+	if (bmdi->cinfo.chip_id != BM_CHIP_ID_1688)
+		return;
+	if (core_num > BM_MAX_CORE_NUM)
+		core_num = BM_MAX_CORE_NUM;
+	if (core_num < 1)
+		core_num = 1;
+	for (core = 0; core < core_num; core++) {
+		for (channel = 0; channel < BM_MSGFIFO_CHANNEL_NUM; channel++)
+			bmdev_msgfifo_reset_core(bmdi, core, channel);
+	}
 }
 
 int bmdev_copy_to_msgfifo(struct bm_device_info *bmdi, bm_kapi_header_t *api_header_p, bm_api_t *bm_api_p, bm_kapi_opt_header_t *api_opt_header_p, u32 channel, bool api_from_userspace)

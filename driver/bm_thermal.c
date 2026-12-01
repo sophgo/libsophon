@@ -210,33 +210,40 @@ static int calc_average(int array[])
 
 int bm_read_temp(struct bm_device_info *bmdi, int *temperature)
 {
-	static int index, read_cnt, r1[20], r2[20], r3[20];
+	struct bm_thermal_filter *filter = &bmdi->c_attr.thermal_filter;
+	int *r1 = filter->r1;
+	int *r2 = filter->r2;
+	int *r3 = filter->r3;
 	int average_r1, average_r2, average_r3;
 
+	mutex_lock(&filter->lock);
+
 	/* read temperature */
-	r1[index] = tempsen_get(bmdi, tempsen_top_sta_tempsen_ch0_result,
+	r1[filter->index] = tempsen_get(bmdi, tempsen_top_sta_tempsen_ch0_result,
 							tempsen_top_sta_tempsen_ch0_result_MASK,
 							tempsen_top_sta_tempsen_ch0_result_OFFSET);
-	r2[index] = tempsen_get(bmdi, tempsen_top_sta_tempsen_ch1_result,
+	r2[filter->index] = tempsen_get(bmdi, tempsen_top_sta_tempsen_ch1_result,
 							tempsen_top_sta_tempsen_ch1_result_MASK,
 							tempsen_top_sta_tempsen_ch1_result_OFFSET);
-	r3[index] = tempsen_get(bmdi, tempsen_top_sta_tempsen_ch2_result,
+	r3[filter->index] = tempsen_get(bmdi, tempsen_top_sta_tempsen_ch2_result,
 							tempsen_top_sta_tempsen_ch2_result_MASK,
 							tempsen_top_sta_tempsen_ch2_result_OFFSET);
-	if (likely(read_cnt == 19)) {
+	if (likely(filter->read_cnt == 19)) {
 		average_r1 = calc_average(r1);
 		average_r2 = calc_average(r2);
 		average_r3 = calc_average(r3);
 	} else {
-		average_r1 = r1[index];
-		average_r2 = r2[index];
-		average_r3 = r3[index];
-		read_cnt++;
+		average_r1 = r1[filter->index];
+		average_r2 = r2[filter->index];
+		average_r3 = r3[filter->index];
+		filter->read_cnt++;
 	}
-	index = (index + 1) % 20;
+	filter->index = (filter->index + 1) % BM_THERMAL_FILTER_WINDOW;
 
 	*temperature = calc_temp(average_r1, average_r2, average_r3);
 	PR_DEBUG("temp = %d mC\n", *temperature);
+
+	mutex_unlock(&filter->lock);
 
 	return 0;
 }

@@ -407,6 +407,7 @@ JpgRet JPU_DecOpen(JpgDecHandle * pHandle, JpgDecOpenParam * pop)
     return ret;
 }
 
+
 JpgRet JPU_DecClose(JpgDecHandle handle)
 {
     JpgRet ret;
@@ -742,6 +743,21 @@ JpgRet JPU_SWReset(int core_idx, JpgHandle handle)
 
     return JPG_RET_SUCCESS;
 }
+
+JpgRet JPU_SWResetAndStart(int core_idx)
+{
+    JpgRet ret;
+
+    JPU_SWTopReset(core_idx);
+    ret = JPU_SWReset(core_idx, NULL);
+    if (ret != JPG_RET_SUCCESS)
+        return ret;
+
+    JpuWriteRegExt(core_idx, MJPEG_INST_CTRL_START_REG, (1<<0));
+
+    return JPG_RET_SUCCESS;
+}
+
 JpgRet JPU_HWReset(int core_idx)
 {
     if (jdi_hw_reset(core_idx) < 0 )
@@ -2014,4 +2030,3 @@ JpgRet JPU_DecSetParam(JpgDecHandle pHandle, JpgDecOpenParam * pop)
 
     return ret;
 }
-

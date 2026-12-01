@@ -262,6 +262,7 @@ struct bmdrv_exec_func
 {
 	struct list_head func_list;
 	bm_get_func_t exec_func;
+	int next_func_id;
 };
 
 typedef struct
@@ -301,6 +302,9 @@ struct bm_pcie_cooling_ctx {
 };
 #endif
 
+struct bm84x6_mbox_ctx;
+struct bm84x6_debug_ctx;
+
 struct bm_device_info {
 	int dev_index;
 	u64 bm_send_api_seq;
@@ -322,6 +326,7 @@ struct bm_device_info {
 	int enable_dyn_freq;
 	int dump_reg_type;
 	int fixed_fan_speed;
+	int gdmcu_read_end;
 	int status; /* active or fault */
 	int status_pcie;
 	int status_over_temp;
@@ -367,8 +372,11 @@ struct bm_device_info {
 	spinlock_t irq_lock;
 	void *pstBmKernelInfo;
 	void *pvShmemInfo;
+	void *mbox_info;              /* per-device 84x6 mailbox state */
+	int mbox_owns_completion;     /* per-device completion ownership */
 	struct chip_fw_map *bm_fw_info;
 	u32 fw_oneshot_mask;
+	u64 fw_park_addr[BM_MAX_FW_ENTRIES];
 #ifndef SOC_MODE
 	struct bm_pcie_cooling_ctx cooling_ctx;
 	vpp_drv_context_t vppdrvctx;
@@ -386,6 +394,9 @@ struct bm_device_info {
 	int status_bmcpu;
 	int status_reset;
 #endif
+	/* 84x6 per-chip contexts, allocated at probe and freed at remove */
+	struct bm84x6_mbox_ctx *bm84x6_mbox;
+	struct bm84x6_debug_ctx *debug84x6;
 };
 
 struct bin_buffer {

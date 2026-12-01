@@ -9,6 +9,7 @@
 #include "bm_cdma.h"
 #include "bm_fw.h"
 #include "bm_memcpy.h"
+#include "bm_msgfifo.h"
 #include "bm1682_eu_cmd.h"
 #ifdef SOC_MODE
 #include "bm1682_soc_firmware_ddr.h"
@@ -343,9 +344,15 @@ static int bmdrv_fw_download_kernel(struct bm_device_info *bmdi, struct file *fi
 		return -EINVAL;
 	}
 
+	/* Compute the effective park address per entry in per-device storage.
+	 * Never write into the shared static firmware tables.
+	 */
+	for (i = 0; i < bmdi->bm_fw_info->fw_count &&
+		    i < ARRAY_SIZE(bmdi->fw_park_addr); i++)
+		bmdi->fw_park_addr[i] = bmdi->bm_fw_info->fw_entries[i].park_addr;
 	/* 1684: ddr fw load address is runtime-determined */
 	if (bmdi->bm_fw_info->chip_id == BM_CHIP_ID_1684)
-		bmdi->bm_fw_info->fw_entries[1].park_addr = ARM_FW_ADDR(bmdi);
+		bmdi->fw_park_addr[1] = ARM_FW_ADDR(bmdi);
 
 	actual_fw_count = bmdi->bm_fw_info->fw_count;
 
@@ -372,7 +379,7 @@ static int bmdrv_fw_download_kernel(struct bm_device_info *bmdi, struct file *fi
 			continue;
 
 		ret = bmdrv_request_and_load_firmware(bmdi, file,
-						       entry->fw_name, entry->park_addr);
+						       entry->fw_name, bmdi->fw_park_addr[i]);
 		if (ret) {
 			pr_err("sophon %d load %s fail, ret = %d\n",
 			       bmdi->dev_index, entry->fw_name, ret);
@@ -476,6 +483,7 @@ static int bmdrv_fw_download(struct bm_device_info *bmdi, struct file *file, pbm
 void bmdrv_fw_unload(struct bm_device_info *bmdi)
 {
 	bmdi->cinfo.bmdrv_stop_arm9(bmdi);
+	bmdev_msgfifo_reset_pointers(bmdi);
 }
 
 static int bmdrv_eu_table_load(struct bm_device_info *bmdi)
@@ -532,6 +540,7 @@ int bmdrv_fw_load(struct bm_device_info *bmdi, struct file *file, pbm_fw_desc fw
 	if ((bmdi->cinfo.chip_id == BM_CHIP_ID_1688) || (bmdi->cinfo.chip_id == BM_CHIP_ID_84X6)) {
 		bmdi->cinfo.bmdrv_stop_arm9(bmdi);
 	}
+	bmdev_msgfifo_reset_pointers(bmdi);
 
 	if (bmdi->cinfo.chip_id == BM_CHIP_ID_1688) {
 		gp_reg_write_idx(bmdi, GP_REG_FW_STATUS, FW_START, 0);

@@ -6,6 +6,7 @@
 #include "84x6_reg.h"
 #include "84x6_irq.h"
 #include "84x6_tsh.h"
+#include "84x6_debug.h"
 
 #ifdef SOC_MODE
 #include <linux/reset.h>
@@ -213,11 +214,33 @@ void bm84x6_stop_smbus(struct bm_device_info *bmdi)
 }
 #endif
 
+/*
+ * The TXP_SYS register sequence below stops the C906 cores by hand before the
+ * firmware park area is overwritten. It is for the SoC flavor only. On PCIe
+ * the same sequence leaves the first firmware image's CDMA transfer from ever
+ * completing ("cdma polling wait timeout"), after which the card is stuck, so
+ * there the stop must not touch these registers at all.
+ */
 void bm84x6_stop_c906(struct bm_device_info *bmdi)
 {
-    mdelay(10);
-
 #ifdef SOC_MODE
+    int coreid;
+
+    if (bmdi->cinfo.chip_id != BM_CHIP_ID_84X6)
+        return;
+
+    for (coreid = 0; coreid < MAX_CORE_NUM; coreid++) {
+        tpusys_write_32(bmdi, TXPSYS0_TPU_SCH_FIFO_REG + coreid * TXPSYS_OFFSET,
+                        0);
+        tpusys_clrbits_32(bmdi,
+                          TXP_SYS0_BASE + TXP_SYS_OFFSET * coreid +
+                          TXP_SYS_GATING_CTRL, 0xFFFFFFFF);
+        tpusys_setbits_32(bmdi,
+                          TXP_SYS0_BASE + TXP_SYS_OFFSET * coreid +
+                          TXP_SYS_SOFT_RESET_CTRL, 0xFFFFFFFF);
+    }
+    mdelay(1);
+
     reset_control_assert(bmdi->cinfo.tc906b0);
     reset_control_assert(bmdi->cinfo.tc906b1);
 #endif
@@ -274,6 +297,10 @@ void bm84x6_start_c906(struct bm_device_info *bmdi)
         tpusys_setbits_32(bmdi,
                           TXP_SYS0_BASE + TXP_SYS_OFFSET * coreid +
                           TXP_SYS_GATING_CTRL, 0xFFFFFFFF);
+        /* Invalidate the previous load's handshake and queue state before
+         * the core runs; the app rewrites them when its mailbox loop is
+         * up. */
+        bm84x6_scaler_info_reset_mbox(bmdi, coreid);
         tpusys_clrbits_32(bmdi,
                           TXP_SYS0_BASE + TXP_SYS_OFFSET * coreid +
                           TXP_SYS_SOFT_RESET_CTRL, 0xFFFFFFFF);

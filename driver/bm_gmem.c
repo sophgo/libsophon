@@ -19,8 +19,6 @@
 #include "84x6_gmem.h"
 #include "bm_debug.h"
 
-int heap_id;
-
 extern u64 bm_ion_get_user_pa(u64 user_addr);
 
 int bmdrv_get_gmem_mode(struct bm_device_info *bmdi)
@@ -61,7 +59,7 @@ int bmdrv_gmem_init(struct bm_device_info *bmdi)
 		return -EINVAL;
 	}
 
-	heap_id = 0;
+	gmem_info->next_heap_id = 0;
 
 	mutex_init(&gmem_info->gmem_mutex);
 

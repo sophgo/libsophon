@@ -714,7 +714,11 @@ static int bmdrv_probe(struct platform_device *pdev)
 	if (rc)
 		goto err_ctrl_add_dev;
 
-	bmdev_register_device(bmdi);
+	rc = bmdev_register_device(bmdi);
+	if (rc) {
+		dev_err(&pdev->dev, "bmdev_register_device failed!\n");
+		goto err_get_boot_loader_version;
+	}
 
 	if (bmdi->cinfo.chip_id == BM_CHIP_ID_1688 ||
 			bmdi->cinfo.chip_id == BM_CHIP_ID_84X6) {
@@ -808,12 +812,14 @@ static int bmdrv_remove(struct platform_device *pdev)
 		bmdrv_remove_bmci();
 		bmdrv_class_destroy();
 	}
-	
-	remove_proc_entry("bmdi_base_info", bmdi_folder);
-	remove_proc_entry("bmdi_lib_info", bmdi_folder);
-	remove_proc_entry("bmdi_api_info", bmdi_folder);
-	remove_proc_entry("tpu_reg_info", bmdi_folder);
-	remove_proc_entry("bmtpu", NULL);
+
+	/* Drop the whole proc subtree. Individual remove_proc_entry() calls
+	 * warned for entries this chip never created (tpu_reg_info) and left
+	 * children such as txpsys behind under /proc/bmtpu. */
+	if (bmdi_folder) {
+		proc_remove(bmdi_folder);
+		bmdi_folder = NULL;
+	}
 
 	return 0;
 }
@@ -838,6 +844,11 @@ static void bmdrv_remove(struct platform_device *pdev)
     bmdrv_hardware_deinit(bmdi);
     bmdrv_software_deinit(bmdi);
     bmdrv_platform_deinit(bmdi, pdev);
+    if (bmdi->cinfo.chip_id == BM_CHIP_ID_84X6) {
+        bmdev_scaler_log_deinit(bmdi);
+        bmdev_shared_mem_exit(bmdi);
+        bmdev_test_proc_exit(bmdi);
+    }
 
     kobject_del(&bmdi->kobj);
 
@@ -846,11 +857,13 @@ static void bmdrv_remove(struct platform_device *pdev)
             bmdrv_class_destroy();
     }
 
-	remove_proc_entry("bmdi_base_info", bmdi_folder);
-	remove_proc_entry("bmdi_lib_info", bmdi_folder);
-	remove_proc_entry("bmdi_api_info", bmdi_folder);
-	remove_proc_entry("tpu_reg_info", bmdi_folder);
-	remove_proc_entry("bmtpu", NULL);
+	/* Drop the whole proc subtree. Individual remove_proc_entry() calls
+	 * warned for entries this chip never created (tpu_reg_info) and left
+	 * children such as txpsys behind under /proc/bmtpu. */
+	if (bmdi_folder) {
+		proc_remove(bmdi_folder);
+		bmdi_folder = NULL;
+	}
 
     return;
 

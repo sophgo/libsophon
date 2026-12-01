@@ -272,6 +272,7 @@ int bmdrv_get_tpu_target_freq(struct bm_device_info *bmdi, enum bm_freq_scaling_
 static void bmdrv_thermal_init(struct bm_device_info *bmdi)
 {
 	int i = 0;
+	struct bm_thermal_filter *filter = &bmdi->c_attr.thermal_filter;
 
 	for (i = 0; i < BM_THERMAL_WINDOW_WIDTH; i++)
 		bmdi->c_attr.thermal_info.elapsed_temp[i] = 0;
@@ -280,6 +281,14 @@ static void bmdrv_thermal_init(struct bm_device_info *bmdi)
 	bmdi->c_attr.thermal_info.idx = 0;
 	bmdi->c_attr.thermal_info.index = 0;
 	bmdi->c_attr.thermal_info.is_off = 0;
+
+	/* per-device temperature filter window */
+	filter->index = 0;
+	filter->read_cnt = 0;
+	memset(filter->r1, 0, sizeof(filter->r1));
+	memset(filter->r2, 0, sizeof(filter->r2));
+	memset(filter->r3, 0, sizeof(filter->r3));
+	mutex_init(&filter->lock);
 #ifndef SOC_MODE
 	bm1684_get_clk_temperature(bmdi);
 #endif
@@ -804,7 +813,7 @@ void bm_npu_utilization_stat(struct bm_device_info *bmdi)
 			core_num = BM_MAX_TPU_CORE_NUM;
 
 		for (core = 0; core < core_num; core++) {
-			int busy = (bmdev_get_scaler_using_flag(core) == TPU_USING_FLAG) ? 1 : 0;
+			int busy = (bmdev_get_scaler_using_flag(bmdi, core) == TPU_USING_FLAG) ? 1 : 0;
 			int idx = c_attr->npu_status_idx_core[core];
 			int sum = 0;
 

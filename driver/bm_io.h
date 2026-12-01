@@ -1,18 +1,28 @@
 #ifndef _BM_IO_H_
 #define _BM_IO_H_
 
+#include <linux/spinlock.h>
+
 typedef enum {
 	MODE_CHOSE_LAYOUT = 0,
 	SETUP_BAR_DEV_LAYOUT = 1
 } BAR_LAYOUT_TYPE;
 
-/* The scalar firmware (master/bmcpu commit 77f2c9f "change share memory
- * for c906B IPC mode", app/cv84x6_drv/include/cv84x6_drv.h SHM_BASE_ADDR)
- * reads api packages from DDR at 0x1081000000 - just above the C906B
- * firmware (0x1080000000-0x1081000000) and after the 4x256M scalar parks.
- * The BAR1 window (84x6_pcie.c part 20) must target the same DDR address;
- * 0x24000000 is only the TPU LMEM alias in the C906's local view. */
-#define TPU_84X6_SHMEM_BASE_ADDR 0x1081000000
+/* The scalar firmware (bmcpu app/cv84x6_drv/include/cv84x6_drv.h
+ * SHM_BASE_ADDR) reads API packages from DDR at 0x1080000000, just after
+ * the 4x256M scalar parks (0x1040000000-0x107fffffff).  The BAR1 window
+ * (84x6_pcie.c part 9 after the layout compaction) must use this same DDR
+ * address; 0x24000000 is only the TPU LMEM alias in the C906's local view. */
+#define TPU_84X6_SHMEM_BASE_ADDR 0x1080000000
+
+/* Base of the per-core struct shared_scaler_info (mailbox header + log
+ * ring).  This is NOT the API shmem base above: the PCIe card boots its
+ * own mix2 firmware and the vendor OpenSBI seeds GP_REG_84X6_FW_STATUS
+ * with 0x81400000, so bmcpu maps its scaler_info at 0x1081400000 +
+ * core*2MB.  The driver must keep using that base for the mailbox even
+ * though API packages live at 0x1080000000.  On SoC the base remains
+ * shmem_base + 4MB (DTS layout). */
+#define TPU_84X6_SCALER_INFO_BASE_ADDR 0x1081400000
 
 
 #define REG_WRITE8(base, off, val)	iowrite8((val), (u8 *)(base + off))
@@ -158,10 +168,15 @@ struct bm_bar_info {
 	u64 bar4_len;
 	void __iomem *bar4_vaddr;
 
+	/* Unused on SOC (no chip installs them, so both stay NULL); present so
+	 * bm_read32()/bm_write32() keep a single chip-agnostic implementation. */
+	bool (*slide_read32)(struct bm_bar_info *bari, u64 address, u32 *val);
+	bool (*slide_write32)(struct bm_bar_info *bari, u64 address, u32 val);
+
 	struct bm_io_bar_vaddr io_bar_vaddr;
 };
 #else
-#define PCIE_BAR1_PART_MAX 24
+#define PCIE_BAR1_PART_MAX 25
 #define PCIE_BAR2_PART_MAX 1
 struct bm_bar_part {
 	u64 offset;
@@ -169,6 +184,24 @@ struct bm_bar_part {
 	u64 dev_start;
 };
 
+/* A 64KB inbound BAR1 window whose iATU target is reprogrammed on access by
+ * the owning chip's slide_read32/slide_write32 callback (per-core C906
+ * TPU_REG / SCH_FIFO+TXP_SYS, TPU_SYS_REG and TSH cfg blocks on 84x6).
+ * "target" caches the device address the window currently points at; ~0ULL
+ * means "needs programming".  Kept in bm_bar_info so other chips can provide
+ * their own sliding windows later. */
+#define BM_SLIDE_WIN_NUM 2
+struct bm_slide_win {
+	u64 offset;		/* BAR1 host offset of the window */
+	u64 len;		/* window size; 0 disables the window */
+	u64 target;		/* programmed 64KB-aligned device target */
+};
+
+/* Per-chip sliding-window accessors, installed by the chip's map_bar.
+ * NULL means "this chip has no sliding windows" (1684/1688).  The callback
+ * owns the lock around both the iATU reprogramming and the MMIO access, so
+ * the window cannot be retargeted between resolve and use.  bar_info is
+ * devm_kzalloc'ed, so the pointers are NULL until a chip installs them. */
 struct bm_bar_info {
 	u64 bar0_start;
 	u64 bar0_dev_start;
@@ -180,6 +213,10 @@ struct bm_bar_info {
 	u64 bar1_dev_start;
 	struct bm_bar_part bar1_part_info[PCIE_BAR1_PART_MAX];
 	void __iomem *bar1_vaddr;
+	struct bm_slide_win slide_win[BM_SLIDE_WIN_NUM];
+	spinlock_t slide_lock;	/* protects iATU reprogramming (hardirq-safe) */
+	bool (*slide_read32)(struct bm_bar_info *bari, u64 address, u32 *val);
+	bool (*slide_write32)(struct bm_bar_info *bari, u64 address, u32 val);
 
 	u64 bar2_start;
 	u64 bar2_dev_start;

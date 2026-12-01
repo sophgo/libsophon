@@ -5,6 +5,7 @@
 
 int bmdrv_proc_init(void);
 void bmdrv_proc_deinit(void);
+int bm_jpeg_dump_bitstream_enabled(void);
 int bmdrv_proc_file_init(struct bm_device_info *bmdi);
 void bmdrv_proc_file_deinit(struct bm_device_info *bmdi);
 int bm_arm9fw_log_init(struct bm_device_info *bmdi, int core_id);

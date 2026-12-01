@@ -30,6 +30,8 @@ int bmdrv_memcpy_init(struct bm_device_info *bmdi)
 	mutex_init(&memcpy_info->cdma_mutex0);
 	mutex_init(&memcpy_info->cdma_mutex1);
 	mutex_init(&memcpy_info->p2p_mutex);
+	spin_lock_init(&memcpy_info->dual_cdma_lock);
+	init_waitqueue_head(&memcpy_info->dual_cdma_wq);
 
 	ret = bmdrv_stagemem_init(bmdi, &memcpy_info->stagemem_s2d, true);
 	if (ret < 0)

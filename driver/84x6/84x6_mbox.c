@@ -5,27 +5,19 @@
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/io.h>
+#include <linux/slab.h>
+#include <linux/mutex.h>
+#include <linux/moduleparam.h>
+#include <linux/seq_file.h>
 #ifdef SOC_MODE
 #include <linux/of_irq.h>
 #endif
 
 #include "84x6_task.h"
 #include "84x6_debug.h"
+#include "84x6_irq.h"
 #include "84x6_mbox.h"
-
-#define MBOX_CORE_NUM 4
-#define MBOX_Q 64
-
-struct mbox_job {
-	u32 seq[MBOX_CORE_NUM];
-	u32 phy_offset;
-	u32 block_num;
-	u8 start;
-	u8 ncores;
-	u8 group_idx;
-	u8 group_num;
-	u8 finished;
-};
+#include "84x6_shmem.h"
 
 #define MBOX_GP_REG47_STS 0xdc
 #define MBOX_GP_REG47_CLR 0xfc
@@ -34,15 +26,35 @@ struct mbox_job {
 #define MBOX_GP_REG46_SET 0xd8
 #define MBOX_SCALAR_IRQ_BIT(core) (4 + (core) * 5)
 
-static struct task_struct *mbox_thread;
-static int mbox_irq;
-static struct bm_device_info *mbox_bmdi;
-static DEFINE_SPINLOCK(mbox_lock);
-static struct mbox_job mbox_q[NUM_HWQS][MBOX_Q];
-static unsigned int mbox_h[NUM_HWQS];
-static unsigned int mbox_t[NUM_HWQS];
-static unsigned int mbox_n[NUM_HWQS];
-static unsigned int mbox_rr;
+/* PCIe: the C906 app raises GP register 0xD8 bit 25, which the chip routes
+ * to INTC line 183; bmdrv_do_irq() dispatches that bit here. The bit is
+ * write-1-set and cleared through 0xF8 (same pair the veth doorbell uses
+ * for 0xD8 bit 24 / INTC 182). */
+#define MBOX_PCIE_GP_CLR 0xf8
+#define MBOX_PCIE_GP_BIT (1u << 25)
+
+static unsigned int mbox_job_timeout_ms = 10000;
+module_param(mbox_job_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(mbox_job_timeout_ms,
+		 "84x6 mailbox ack timeout in ms (default 10000, 0 disables)");
+
+static int mbox_pcie_irq_id = BM84X6_MBOX_IRQ_ID;
+module_param(mbox_pcie_irq_id, int, 0644);
+MODULE_PARM_DESC(mbox_pcie_irq_id,
+		 "84x6 PCIe mailbox completion INTC line (default 183, <0 polls)");
+
+/* PCIe only: how long an API call waits for the C906 app to initialize its
+ * mailbox before giving up with -EBUSY.  0 keeps the old single-shot
+ * behaviour.  The app needs ~29s after probe on the CV84X6 PCIe card. */
+static unsigned int mbox_ready_timeout_ms = 30000;
+module_param(mbox_ready_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(mbox_ready_timeout_ms,
+		 "84x6 PCIe: max wait for the C906 app mailbox in ms (default 30000, 0 disables)");
+
+static struct bm84x6_mbox_ctx *bm_mbox(struct bm_device_info *bmdi)
+{
+	return bmdi ? bmdi->bm84x6_mbox : NULL;
+}
 
 static u64 mbox_pack(u32 phy_offset, u32 block_num, u32 group_num,
 		     u32 group_idx, u32 start, int hwq)
@@ -60,14 +72,14 @@ static u64 mbox_pack(u32 phy_offset, u32 block_num, u32 group_num,
 	return v;
 }
 
-static int mbox_ring_full(int core)
+static int mbox_ring_full(struct bm_device_info *bmdi, int core)
 {
 	struct shared_scaler_info *b;
 	u32 seq, ack;
 
 	if (core < 0 || core >= MBOX_CORE_NUM)
 		return 1;
-	b = bmdev_scaler_info(core);
+	b = bmdev_scaler_info_for(bmdi, core);
 	if (!b)
 		return 1;
 	seq = READ_ONCE(b->mbox_seq);
@@ -75,14 +87,14 @@ static int mbox_ring_full(int core)
 	return (seq - ack) >= MBOX_DEPTH;
 }
 
-static u32 mbox_pending(int core)
+static u32 mbox_pending(struct bm_device_info *bmdi, int core)
 {
 	struct shared_scaler_info *b;
 	u32 seq, ack;
 
 	if (core < 0 || core >= MBOX_CORE_NUM)
 		return MBOX_DEPTH;
-	b = bmdev_scaler_info(core);
+	b = bmdev_scaler_info_for(bmdi, core);
 	if (!b)
 		return MBOX_DEPTH;
 	seq = READ_ONCE(b->mbox_seq);
@@ -90,7 +102,8 @@ static u32 mbox_pending(int core)
 	return seq - ack;
 }
 
-static int mbox_claim(int lo, int hi, int need, int *start)
+static int mbox_claim(struct bm84x6_mbox_ctx *m, struct bm_device_info *bmdi,
+		      int lo, int hi, int need, int *start)
 {
 	int span = hi - lo;
 	int nwin, k, best;
@@ -102,13 +115,13 @@ static int mbox_claim(int lo, int hi, int need, int *start)
 	best = -1;
 	best_load = 0;
 	for (k = 0; k < nwin; k++) {
-		int s = lo + (mbox_rr + k) % nwin;
+		int s = lo + (m->rr + k) % nwin;
 		int i;
 		u32 peak = 0;
 		int full = 0;
 
 		for (i = 0; i < need; i++) {
-			u32 p = mbox_pending(s + i);
+			u32 p = mbox_pending(bmdi, s + i);
 
 			if (p >= MBOX_DEPTH)
 				full = 1;
@@ -125,16 +138,17 @@ static int mbox_claim(int lo, int hi, int need, int *start)
 	if (best < 0)
 		return -EAGAIN;
 	*start = best;
-	mbox_rr = (best - lo + 1) % nwin;
+	m->rr = (best - lo + 1) % nwin;
 	return 0;
 }
 
-static int mbox_job_acked(struct mbox_job *job)
+static int mbox_job_acked(struct bm_device_info *bmdi, struct mbox_job *job)
 {
 	int i;
 
 	for (i = 0; i < job->ncores; i++) {
-		struct shared_scaler_info *b = bmdev_scaler_info(job->start + i);
+		struct shared_scaler_info *b =
+			bmdev_scaler_info_for(bmdi, job->start + i);
 		u32 ack;
 
 		if (!b)
@@ -146,15 +160,16 @@ static int mbox_job_acked(struct mbox_job *job)
 	return 1;
 }
 
-static void mbox_kick_core(int core)
+static void mbox_kick_core(struct bm_device_info *bmdi, int core)
 {
-	if (!mbox_bmdi || core < 0 || core >= MBOX_CORE_NUM)
+	if (!bmdi || core < 0 || core >= MBOX_CORE_NUM)
 		return;
-	top_reg_write(mbox_bmdi, MBOX_GP_REG46_SET,
+	top_reg_write(bmdi, MBOX_GP_REG46_SET,
 		      1u << MBOX_SCALAR_IRQ_BIT(core));
 }
 
-static void mbox_post_group(struct mbox_job *job, int hwq)
+static void mbox_post_group(struct bm_device_info *bmdi, struct mbox_job *job,
+			    int hwq)
 {
 	u64 info;
 	int i;
@@ -162,7 +177,8 @@ static void mbox_post_group(struct mbox_job *job, int hwq)
 	info = mbox_pack(job->phy_offset, job->block_num, job->group_num,
 			 job->group_idx, job->start, hwq);
 	for (i = 0; i < job->ncores; i++) {
-		struct shared_scaler_info *b = bmdev_scaler_info(job->start + i);
+		struct shared_scaler_info *b =
+			bmdev_scaler_info_for(bmdi, job->start + i);
 		u32 tail;
 
 		tail = READ_ONCE(b->mbox_seq);
@@ -172,17 +188,19 @@ static void mbox_post_group(struct mbox_job *job, int hwq)
 		WRITE_ONCE(b->mbox_seq, tail + 1);
 		wmb();
 	}
+	job->posted = jiffies;
 }
 
-static void mbox_kick_job(struct mbox_job *job)
+static void mbox_kick_job(struct bm_device_info *bmdi, struct mbox_job *job)
 {
 	int i;
 
 	for (i = 0; i < job->ncores; i++)
-		mbox_kick_core(job->start + i);
+		mbox_kick_core(bmdi, job->start + i);
 }
 
-static int mbox_fill_ahead(struct mbox_job *job, int hwq)
+static int mbox_fill_ahead(struct bm_device_info *bmdi, struct mbox_job *job,
+			   int hwq)
 {
 	int posted = 0;
 
@@ -191,76 +209,165 @@ static int mbox_fill_ahead(struct mbox_job *job, int hwq)
 		int c;
 
 		for (c = 0; c < job->ncores; c++) {
-			if (mbox_ring_full(job->start + c))
+			if (mbox_ring_full(bmdi, job->start + c))
 				full = 1;
 		}
 		if (full)
 			break;
 		job->group_idx++;
-		mbox_post_group(job, hwq);
+		mbox_post_group(bmdi, job, hwq);
 		posted = 1;
 	}
 	return posted;
 }
 
-static void mbox_queue_pending(void)
+static void mbox_queue_pending(struct bm84x6_mbox_ctx *m,
+			       struct bm_device_info *bmdi)
 {
 	int hwq;
 
 	for (hwq = 0; hwq < NUM_HWQS; hwq++) {
-		unsigned int idx = mbox_h[hwq];
+		unsigned int idx = m->h[hwq];
 		unsigned int n;
 
-		for (n = 0; n < mbox_n[hwq]; n++) {
-			struct mbox_job *job = &mbox_q[hwq][idx];
+		for (n = 0; n < m->n[hwq]; n++) {
+			struct mbox_job *job = &m->q[hwq][idx];
 
-			if (!job->finished && mbox_fill_ahead(job, hwq))
-				mbox_kick_job(job);
+			if (!job->finished && mbox_fill_ahead(bmdi, job, hwq))
+				mbox_kick_job(bmdi, job);
 			idx = (idx + 1) % MBOX_Q;
 		}
 	}
 }
 
+/* Best-effort: stamp the shared API header's result field so a job that
+ * never ran is not silently completed as success. */
+static void mbox_mark_failed(struct bm_device_info *bmdi,
+			     const struct mbox_job *job, int err)
+{
+	u32 rp = job->phy_offset / sizeof(u32) +
+		 offsetof(bm_kapi_header_t, result) / sizeof(u32);
+
+	bm84x6_shmem_reg_write(bmdi, rp, (u32)err);
+}
+
 static void mbox_drain(struct bm_device_info *bmdi)
 {
+	struct bm84x6_mbox_ctx *m = bm_mbox(bmdi);
+	unsigned long timeout = msecs_to_jiffies(mbox_job_timeout_ms);
+	bool degrade = false;
 	int hwq;
 
+	if (!m)
+		return;
 	for (hwq = 0; hwq < NUM_HWQS; hwq++) {
 		int ncomplete = 0;
 		unsigned int idx, n;
 		unsigned long flags;
 
-		spin_lock_irqsave(&mbox_lock, flags);
-		idx = mbox_h[hwq];
-		for (n = 0; n < mbox_n[hwq]; n++) {
-			struct mbox_job *job = &mbox_q[hwq][idx];
+		spin_lock_irqsave(&m->lock, flags);
+		idx = m->h[hwq];
+		for (n = 0; n < m->n[hwq]; n++) {
+			struct mbox_job *job = &m->q[hwq][idx];
 
-			if (!job->finished) {
-				if (mbox_fill_ahead(job, hwq))
-					mbox_kick_job(job);
-				if (job->group_idx >= job->group_num && mbox_job_acked(job))
-					job->finished = 1;
+			if (job->finished) {
+				/* already released */
+			} else if (job->group_idx >= job->group_num &&
+				   mbox_job_acked(bmdi, job)) {
+				m->fails = 0;
+				job->finished = 1;
+			} else if (timeout &&
+				   time_after(jiffies, job->posted + timeout)) {
+				pr_err("bm-sophon%d: mbox job timeout hwq %d offset 0x%x (ack %u/%u), failing it\n",
+				       bmdi->dev_index, hwq, job->phy_offset,
+				       job->seq[0], job->group_idx);
+				mbox_mark_failed(bmdi, job, -ETIMEDOUT);
+				job->finished = 1;
+				if (++m->fails >= MBOX_FAIL_THRESHOLD) {
+					degrade = true;
+					pr_err("bm-sophon%d: mailbox degraded after %u consecutive timeouts\n",
+					       bmdi->dev_index, m->fails);
+				}
+			} else if (mbox_fill_ahead(bmdi, job, hwq)) {
+				mbox_kick_job(bmdi, job);
 			}
 			idx = (idx + 1) % MBOX_Q;
 		}
-		while (mbox_n[hwq] && mbox_q[hwq][mbox_h[hwq]].finished) {
-			mbox_h[hwq] = (mbox_h[hwq] + 1) % MBOX_Q;
-			mbox_n[hwq]--;
+		/* On degrade release every remaining job: no ack will ever be
+		 * observed and the send path refuses new work from now on. */
+		if (degrade) {
+			unsigned int k = m->h[hwq];
+
+			for (n = 0; n < m->n[hwq]; n++) {
+				m->q[hwq][k].finished = 1;
+				k = (k + 1) % MBOX_Q;
+			}
+		}
+		while (m->n[hwq] && m->q[hwq][m->h[hwq]].finished) {
+			m->h[hwq] = (m->h[hwq] + 1) % MBOX_Q;
+			m->n[hwq]--;
 			ncomplete++;
 		}
-		spin_unlock_irqrestore(&mbox_lock, flags);
+		spin_unlock_irqrestore(&m->lock, flags);
 		while (ncomplete--)
 			bmdev_mbox_complete_hwq(bmdi, hwq);
 	}
+
+	if (degrade) {
+		/* Release any job left in hwqs scanned before the threshold
+		 * was crossed. */
+		for (hwq = 0; hwq < NUM_HWQS; hwq++) {
+			int ncomplete = 0;
+			unsigned long flags;
+			unsigned int k, i;
+
+			spin_lock_irqsave(&m->lock, flags);
+			k = m->h[hwq];
+			for (i = 0; i < m->n[hwq]; i++) {
+				m->q[hwq][k].finished = 1;
+				k = (k + 1) % MBOX_Q;
+			}
+			while (m->n[hwq]) {
+				m->h[hwq] = (m->h[hwq] + 1) % MBOX_Q;
+				m->n[hwq]--;
+				ncomplete++;
+			}
+			spin_unlock_irqrestore(&m->lock, flags);
+			while (ncomplete--)
+				bmdev_mbox_complete_hwq(bmdi, hwq);
+		}
+		WRITE_ONCE(m->started, 0);
+		WRITE_ONCE(m->degraded, 1);
+		bmdev_mbox_take_completion(bmdi, 0);
+	}
 }
+
+#ifndef SOC_MODE
+/* PCIe: bmdrv_do_irq() dispatches the INTC bit to this handler. Clear the
+ * source before draining so a completion arriving during the drain re-raises
+ * the line instead of being lost. */
+static void mbox_pcie_irq_adapter(struct bm_device_info *bmdi)
+{
+	struct bm84x6_mbox_ctx *m = bm_mbox(bmdi);
+
+	if (m)
+		WRITE_ONCE(m->irqs, READ_ONCE(m->irqs) + 1);
+	top_reg_write(bmdi, MBOX_PCIE_GP_CLR, MBOX_PCIE_GP_BIT);
+	mbox_drain(bmdi);
+}
+#endif
 
 static int mbox_thread_fn(void *data)
 {
 	struct bm_device_info *bmdi = data;
+	struct bm84x6_mbox_ctx *m = bm_mbox(bmdi);
 
 	while (!kthread_should_stop()) {
 		mbox_drain(bmdi);
-		if (READ_ONCE(mbox_irq) > 0)
+		if (m && READ_ONCE(m->degraded))
+			break;
+		if (m && (READ_ONCE(m->irq) > 0 ||
+			  READ_ONCE(m->submodule_irq) >= 0))
 			usleep_range(2000, 4000);
 		else
 			usleep_range(100, 200);
@@ -311,78 +418,286 @@ static int mbox_map_gp_irq(struct bm_device_info *bmdi)
 		return -EINVAL;
 	return virq;
 }
-#endif
 
-int bmdev_mbox_ready(void)
+/* Platform-bus mailbox interrupt setup. The C906 app raises SPI 213 by
+ * setting the TPU GP register 47 bit 1. */
+static void mbox_request_gp_irq(struct bm_device_info *bmdi,
+				struct bm84x6_mbox_ctx *m)
 {
-	return (mbox_irq > 0 || mbox_thread) && bmdev_scaler_info(0);
+	int virq, ret;
+
+	top_reg_write(bmdi, MBOX_GP_REG47_CLR, MBOX_GP_BIT);
+	virq = mbox_map_gp_irq(bmdi);
+	if (virq > 0) {
+		irq_set_irq_type(virq, IRQ_TYPE_LEVEL_HIGH);
+		ret = request_threaded_irq(virq, NULL, mbox_gp_thread,
+					   IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
+					   "mbox", bmdi);
+		if (!ret) {
+			m->irq = virq;
+			pr_info("mbox gp irq %d\n", virq);
+		} else {
+			pr_err("mbox gp irq request %d failed %d\n", virq, ret);
+		}
+	} else {
+		pr_err("mbox gp irq map failed %d\n", virq);
+	}
+}
+#endif /* SOC_MODE */
+
+static bool mbox_header_plausible(struct bm_device_info *bmdi, int core)
+{
+	struct shared_scaler_info *b = bmdev_scaler_info_for(bmdi, core);
+	u32 core_id, buf;
+
+	if (!b)
+		return false;
+	/* A PCIe card whose C906 app has not initialized the header reads
+	 * back raw DDR patterns here; without this check every API would
+	 * wait out the sync timeout. */
+	core_id = READ_ONCE(b->core_id);
+	buf = READ_ONCE(b->buffer_size);
+	if (core_id >= MBOX_CORE_NUM || buf == 0 || buf > 0x200000)
+		return false;
+	return true;
+}
+
+/* Firmware handshake (app/bmcpu/bmcpu.c:150-154): the C906 app runs
+ * init_shared_memory() and only then shm_set_running_flag(0xAA550001),
+ * immediately before entering msgfifo_scan().  So 0xAA550001 is the exact
+ * "mailbox loop is up" value.  While processing, the app rewrites the flag
+ * with progress values (0xAA55D001 / 0xAA55D002, cv84x6_process.c:655/664)
+ * and 0xAA55DEAD on a crash, so this equality test is only valid before
+ * the mailbox is started.  The driver resets the flag before releasing the
+ * firmware (bm84x6_scaler_info_reset_mbox()) so a stale value from the
+ * previous load can never qualify. */
+#ifndef SOC_MODE
+#define MBOX_APP_RUNNING_FLAG 0xaa550001u
+
+static bool mbox_app_ready(struct bm_device_info *bmdi, int core)
+{
+	struct shared_scaler_info *b = bmdev_scaler_info_for(bmdi, core);
+
+	return b && READ_ONCE(b->running_flag) == MBOX_APP_RUNNING_FLAG;
+}
+#endif /* !SOC_MODE */
+
+/* The API call sites all run in process context (see the ioctl paths in
+ * bm_api.c), so this wait may sleep.  It replaces the old immediate -EBUSY
+ * with a bounded retry; without it the first API after insmod was posted
+ * before the C906 app existed and died on the 10s job timeout. */
+#ifndef SOC_MODE
+#define MBOX_READY_POLL_MS 100
+
+static int mbox_pcie_wait_ready(struct bm_device_info *bmdi,
+				struct bm84x6_mbox_ctx *m)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(mbox_ready_timeout_ms);
+	bool logged = false;
+
+	for (;;) {
+		if (READ_ONCE(m->degraded))
+			return 0;
+		if (!READ_ONCE(m->started))
+			bmdev_mbox_start(bmdi);
+		if (READ_ONCE(m->started))
+			return mbox_header_plausible(bmdi, 0);
+		if (!mbox_ready_timeout_ms ||
+		    !time_before(jiffies, deadline)) {
+			pr_warn_ratelimited("bm-sophon%d: C906 app mailbox not ready after %u ms\n",
+					    bmdi->dev_index, mbox_ready_timeout_ms);
+			return 0;
+		}
+		if (!logged) {
+			pr_info_ratelimited("bm-sophon%d: waiting for the C906 app mailbox (up to %u ms)\n",
+					    bmdi->dev_index, mbox_ready_timeout_ms);
+			logged = true;
+		}
+		msleep(MBOX_READY_POLL_MS);
+	}
+}
+#endif /* !SOC_MODE */
+
+/*
+ * May sleep: when the mailbox has not been started yet (PCIe C906 app not
+ * initialized at probe time, or reloaded through the load-fw ioctl) this
+ * retries the start.  On PCIe it keeps retrying until the app publishes its
+ * running flag or mbox_ready_timeout_ms expires; SoC keeps the old
+ * single-shot behaviour.
+ */
+int bmdev_mbox_ready(struct bm_device_info *bmdi)
+{
+	struct bm84x6_mbox_ctx *m = bm_mbox(bmdi);
+
+	if (!m)
+		return 0;
+	if (READ_ONCE(m->degraded))
+		return 0;
+#ifdef SOC_MODE
+	if (!READ_ONCE(m->started)) {
+		bmdev_mbox_start(bmdi);
+		if (!READ_ONCE(m->started))
+			return 0;
+	}
+	if (!bmdev_scaler_info_for(bmdi, 0))
+		return 0;
+	return 1;
+#else
+	return mbox_pcie_wait_ready(bmdi, m);
+#endif
 }
 
 void bmdev_mbox_start(struct bm_device_info *bmdi)
 {
+	struct bm84x6_mbox_ctx *m;
 	int i;
 
-	if (mbox_irq > 0 || mbox_thread)
+	if (!bmdi)
 		return;
+	m = bm_mbox(bmdi);
+	if (!m) {
+		m = kzalloc(sizeof(*m), GFP_KERNEL);
+		if (!m) {
+			pr_err("bm-sophon%d: mbox state alloc failed\n",
+			       bmdi->dev_index);
+			return;
+		}
+		spin_lock_init(&m->lock);
+		mutex_init(&m->start_lock);
+		m->submodule_irq = -1;
+		bmdi->bm84x6_mbox = m;
+		m->bmdi = bmdi;
+	}
+	if (READ_ONCE(m->degraded))
+		return;
+	if (!mutex_trylock(&m->start_lock))
+		return;
+	if (READ_ONCE(m->started)) {
+		mutex_unlock(&m->start_lock);
+		return;
+	}
+
+	/* Every core we may dispatch to must be addressable, and on PCIe the
+	 * C906 app must have initialized the shared header and published its
+	 * running flag first.  Leave the mailbox object allocated but not
+	 * started when either is missing so a later bmdev_mbox_ready() can
+	 * retry. */
 	for (i = 0; i < MBOX_CORE_NUM && i < bmdi->cinfo.tpu_core_num; i++) {
-		struct shared_scaler_info *b = bmdev_scaler_info(i);
+		struct shared_scaler_info *b = bmdev_scaler_info_for(bmdi, i);
+
+		if (!b) {
+			if (!m->deferred)
+				pr_warn("bm-sophon%d: mbox unavailable, core %d shared window not mapped (multi-function mode?)\n",
+					bmdi->dev_index, i);
+			m->deferred = 1;
+			mutex_unlock(&m->start_lock);
+			return;
+		}
+#ifndef SOC_MODE
+		if (!mbox_header_plausible(bmdi, i) ||
+		    !mbox_app_ready(bmdi, i)) {
+			if (!m->deferred)
+				pr_info("bm-sophon%d: mbox deferred until the C906 app is ready (core %d running=0x%x)\n",
+					bmdi->dev_index, i,
+					READ_ONCE(b->running_flag));
+			m->deferred = 1;
+			mutex_unlock(&m->start_lock);
+			return;
+		}
+#endif
+	}
+	m->deferred = 0;
+
+	for (i = 0; i < MBOX_CORE_NUM && i < bmdi->cinfo.tpu_core_num; i++) {
+		struct shared_scaler_info *b = bmdev_scaler_info_for(bmdi, i);
 		int s;
 
-		if (!b)
-			return;
 		WRITE_ONCE(b->mbox_seq, 0);
 		WRITE_ONCE(b->mbox_ack, 0);
 		WRITE_ONCE(b->mbox_info, 0);
 		for (s = 0; s < MBOX_DEPTH; s++)
 			WRITE_ONCE(b->mbox_slot[s], 0);
 	}
-	memset(mbox_h, 0, sizeof(mbox_h));
-	memset(mbox_t, 0, sizeof(mbox_t));
-	memset(mbox_n, 0, sizeof(mbox_n));
-	mbox_bmdi = bmdi;
-	bmdev_mbox_take_completion(1);
+	memset(m->h, 0, sizeof(m->h));
+	memset(m->t, 0, sizeof(m->t));
+	memset(m->n, 0, sizeof(m->n));
+	m->rr = 0;
+	m->fails = 0;
 #ifdef SOC_MODE
-	{
-		int virq, ret;
-
-		top_reg_write(bmdi, MBOX_GP_REG47_CLR, MBOX_GP_BIT);
-		virq = mbox_map_gp_irq(bmdi);
-		if (virq > 0) {
-			irq_set_irq_type(virq, IRQ_TYPE_LEVEL_HIGH);
-			ret = request_threaded_irq(virq, NULL, mbox_gp_thread,
-						   IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
-						   "mbox", bmdi);
-			if (!ret) {
-				mbox_irq = virq;
-				pr_info("mbox gp irq %d\n", virq);
-			} else {
-				pr_err("mbox gp irq request %d failed %d\n", virq, ret);
-			}
-		} else {
-			pr_err("mbox gp irq map failed %d\n", virq);
-		}
+	/* The GP-register interrupt only exists on the platform bus. */
+	if (m->irq <= 0)
+		mbox_request_gp_irq(bmdi, m);
+#else
+	/* PCIe: register the INTC bit the firmware raises for mailbox
+	 * completion, forwarded to the host through the single MSI. */
+	if (mbox_pcie_irq_id >= 0 && mbox_pcie_irq_id < 192 &&
+	    m->submodule_irq < 0) {
+		bmdrv_submodule_request_irq(bmdi, mbox_pcie_irq_id,
+					    mbox_pcie_irq_adapter);
+		m->submodule_irq = mbox_pcie_irq_id;
+		pr_info("bm-sophon%d: mbox intc irq %d\n", bmdi->dev_index,
+			m->submodule_irq);
 	}
 #endif
-	mbox_thread = kthread_run(mbox_thread_fn, bmdi, "bm_mbox");
-	if (IS_ERR(mbox_thread)) {
-		pr_err("mbox thread start failed\n");
-		mbox_thread = NULL;
-		if (mbox_irq <= 0)
-			bmdev_mbox_take_completion(0);
+	m->thread = kthread_run(mbox_thread_fn, bmdi, "bm_mbox%d",
+				bmdi->dev_index);
+	if (IS_ERR(m->thread)) {
+		pr_err("bm-sophon%d: mbox thread start failed\n", bmdi->dev_index);
+		m->thread = NULL;
+		mutex_unlock(&m->start_lock);
+		return;
 	}
+#ifdef SOC_MODE
+	/* On SoC the TSH IRQ tasklet exists and must not also reap this
+	 * device; on PCIe no TSH IRQ is wired, so the ownership is taken on
+	 * the first successful submit instead. */
+	bmdev_mbox_take_completion(bmdi, 1);
+#endif
+	WRITE_ONCE(m->started, 1);
+	mutex_unlock(&m->start_lock);
 }
 
-void bmdev_mbox_stop(void)
+void bmdev_mbox_stop(struct bm_device_info *bmdi)
 {
-	if (mbox_irq > 0) {
-		free_irq(mbox_irq, mbox_bmdi);
-		mbox_irq = 0;
+	struct bm84x6_mbox_ctx *m = bm_mbox(bmdi);
+	int hwq;
+
+	if (!m)
+		return;
+	if (m->irq > 0) {
+		free_irq(m->irq, bmdi);
+		m->irq = 0;
 	}
-	if (mbox_thread) {
-		kthread_stop(mbox_thread);
-		mbox_thread = NULL;
+#ifndef SOC_MODE
+	if (m->submodule_irq >= 0) {
+		bmdrv_submodule_free_irq(bmdi, m->submodule_irq);
+		m->submodule_irq = -1;
 	}
-	bmdev_mbox_take_completion(0);
+#endif
+	if (m->thread) {
+		kthread_stop(m->thread);
+		m->thread = NULL;
+	}
+	WRITE_ONCE(m->started, 0);
+	bmdev_mbox_take_completion(bmdi, 0);
+	/* Release everything still queued so waiters are woken and the hwq
+	 * kfifos do not carry stale entries into a later probe. */
+	for (hwq = 0; hwq < NUM_HWQS; hwq++) {
+		int ncomplete = 0;
+		unsigned long flags;
+
+		spin_lock_irqsave(&m->lock, flags);
+		while (m->n[hwq]) {
+			m->h[hwq] = (m->h[hwq] + 1) % MBOX_Q;
+			m->n[hwq]--;
+			ncomplete++;
+		}
+		spin_unlock_irqrestore(&m->lock, flags);
+		while (ncomplete--)
+			bmdev_mbox_complete_hwq(bmdi, hwq);
+	}
+	kfree(m);
+	bmdi->bm84x6_mbox = NULL;
 }
 
 int bmdev_mbox_submit(struct bm_device_info *bmdi, int hwq_idx, u32 phy_offset,
@@ -390,6 +705,7 @@ int bmdev_mbox_submit(struct bm_device_info *bmdi, int hwq_idx, u32 phy_offset,
 		      u64 *info_out)
 {
 	int need = (int)block_num + 1;
+	struct bm84x6_mbox_ctx *m;
 	int nmax;
 	int lo, hi;
 	int start = 0;
@@ -402,8 +718,9 @@ int bmdev_mbox_submit(struct bm_device_info *bmdi, int hwq_idx, u32 phy_offset,
 		return -EINVAL;
 	if (group_num > 0x1f)
 		return -EINVAL;
-	if (!bmdev_mbox_ready())
+	if (!bmdev_mbox_ready(bmdi))
 		return -ENODEV;
+	m = bm_mbox(bmdi);
 	nmax = bmdi->cinfo.tpu_core_num;
 	if (nmax > MBOX_CORE_NUM)
 		nmax = MBOX_CORE_NUM;
@@ -429,15 +746,14 @@ int bmdev_mbox_submit(struct bm_device_info *bmdi, int hwq_idx, u32 phy_offset,
 	for (;;) {
 		int ret;
 
-		spin_lock_irqsave(&mbox_lock, flags);
-		if (mbox_n[hwq_idx] >= MBOX_Q) {
-			spin_unlock_irqrestore(&mbox_lock, flags);
+		spin_lock_irqsave(&m->lock, flags);
+		if (m->n[hwq_idx] >= MBOX_Q) {
 			ret = -EAGAIN;
 		} else {
-			mbox_queue_pending();
-			ret = mbox_claim(lo, hi, need, &start);
+			mbox_queue_pending(m, bmdi);
+			ret = mbox_claim(m, bmdi, lo, hi, need, &start);
 			if (!ret) {
-				struct mbox_job *job = &mbox_q[hwq_idx][mbox_t[hwq_idx]];
+				struct mbox_job *job = &m->q[hwq_idx][m->t[hwq_idx]];
 
 				job->phy_offset = phy_offset;
 				job->block_num = block_num;
@@ -446,18 +762,22 @@ int bmdev_mbox_submit(struct bm_device_info *bmdi, int hwq_idx, u32 phy_offset,
 				job->group_idx = 0;
 				job->group_num = (u8)group_num;
 				job->finished = 0;
-				mbox_post_group(job, hwq_idx);
-				mbox_fill_ahead(job, hwq_idx);
-				mbox_kick_job(job);
+				job->posted = jiffies;
+				mbox_post_group(bmdi, job, hwq_idx);
+				mbox_fill_ahead(bmdi, job, hwq_idx);
+				mbox_kick_job(bmdi, job);
+				/* From the first post on, this device's
+				 * completions belong to the mailbox. */
+				bmdev_mbox_take_completion(bmdi, 1);
 				info = mbox_pack(phy_offset, block_num, group_num,
 						 0, start, hwq_idx);
-				mbox_t[hwq_idx] = (mbox_t[hwq_idx] + 1) % MBOX_Q;
-				mbox_n[hwq_idx]++;
+				m->t[hwq_idx] = (m->t[hwq_idx] + 1) % MBOX_Q;
+				m->n[hwq_idx]++;
 				if (info_out)
 					*info_out = info;
 			}
-			spin_unlock_irqrestore(&mbox_lock, flags);
 		}
+		spin_unlock_irqrestore(&m->lock, flags);
 		if (!ret)
 			return 0;
 		if (ret != -EAGAIN)
@@ -467,5 +787,48 @@ int bmdev_mbox_submit(struct bm_device_info *bmdi, int hwq_idx, u32 phy_offset,
 			return -ETIMEDOUT;
 		}
 		usleep_range(200, 400);
+	}
+}
+
+void bmdev_mbox_show(struct seq_file *s, struct bm_device_info *bmdi)
+{
+	struct bm84x6_mbox_ctx *m = bm_mbox(bmdi);
+	int hwq, core;
+
+	if (!m) {
+		seq_puts(s, "mbox: not initialized\n");
+		return;
+	}
+	seq_printf(s, "mbox: started=%d degraded=%d deferred=%d fails=%u irqs=%u irq=%d submodule_irq=%d\n",
+		   m->started, m->degraded, m->deferred, m->fails,
+		   READ_ONCE(m->irqs), m->irq, m->submodule_irq);
+#ifndef SOC_MODE
+	if (bmdi->cinfo.bmdrv_get_irq_status) {
+		u32 st[6] = {0};
+
+		bmdi->cinfo.bmdrv_get_irq_status(bmdi, st);
+		seq_printf(s, "  intc: %08x %08x %08x %08x %08x %08x\n",
+			   st[0], st[1], st[2], st[3], st[4], st[5]);
+	}
+#endif
+	for (hwq = 0; hwq < NUM_HWQS; hwq++) {
+		if (m->n[hwq])
+			seq_printf(s, "  hwq%d: queued=%u head=%u tail=%u\n",
+				   hwq, m->n[hwq], m->h[hwq], m->t[hwq]);
+	}
+	for (core = 0; core < MBOX_CORE_NUM && core < bmdi->cinfo.tpu_core_num;
+	     core++) {
+		struct shared_scaler_info *b = bmdev_scaler_info_for(bmdi, core);
+
+		if (!b) {
+			seq_printf(s, "  core%d: header not mapped\n", core);
+			continue;
+		}
+		seq_printf(s, "  core%d: seq=%u ack=%u core_id=%u buffer_size=%u recv=%u proc=%u running=0x%x api=0x%x result=%d\n",
+			   core, READ_ONCE(b->mbox_seq), READ_ONCE(b->mbox_ack),
+			   READ_ONCE(b->core_id), READ_ONCE(b->buffer_size),
+			   READ_ONCE(b->recvmsg_cnt), READ_ONCE(b->procmsg_cnt),
+			   READ_ONCE(b->running_flag), READ_ONCE(b->cur_api_id),
+			   (int)READ_ONCE(b->cur_api_result));
 	}
 }

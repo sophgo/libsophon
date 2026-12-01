@@ -20,6 +20,8 @@
 
 struct bm_ctrl_info *bmci;
 int dev_count;
+/* Protects bmci->bm_dev_list, bmci->dev_count and the legacy dev_count. */
+static DEFINE_MUTEX(bmci_lock);
 
 int bmdrv_init_bmci(struct chip_info *cinfo)
 {
@@ -32,44 +34,102 @@ int bmdrv_init_bmci(struct chip_info *cinfo)
 	INIT_LIST_HEAD(&bmci->bm_dev_list);
 	bmci->dev_count = 0;
 	rc = bmdev_ctl_register_device(bmci);
+	if (rc) {
+		pr_err("bmci: register control device failed %d\n", rc);
+		kfree(bmci);
+		bmci = NULL;
+	}
 	return rc;
 }
 
 int bmdrv_remove_bmci(void)
 {
-	bmdev_ctl_unregister_device(bmci);
-	kfree(bmci);
+	struct bm_ctrl_info *ctl;
+	struct bm_dev_list *pos, *tmp;
+
+	mutex_lock(&bmci_lock);
+	if (bmci == NULL) {
+		mutex_unlock(&bmci_lock);
+		return 0;
+	}
+	if (bmci->dev_count != 0) {
+		/* Another device is still registered; keep the singleton. */
+		mutex_unlock(&bmci_lock);
+		return -EBUSY;
+	}
+	/*
+	 * Detach the module singleton first so a racing lookup cannot pick up
+	 * the list nodes we are about to free.
+	 */
+	ctl = bmci;
+	bmci = NULL;
+	dev_count = 0;
+	list_for_each_entry_safe(pos, tmp, &ctl->bm_dev_list, list) {
+		list_del(&pos->list);
+		kfree(pos);
+	}
+	ctl->dev_count = 0;
+	mutex_unlock(&bmci_lock);
+
+	bmdev_ctl_unregister_device(ctl);
+	kfree(ctl);
 	return 0;
 }
 
-int bmdrv_ctrl_add_dev(struct bm_ctrl_info *bmci, struct bm_device_info *bmdi)
+int bmdrv_ctrl_add_dev(struct bm_ctrl_info *ctl, struct bm_device_info *bmdi)
 {
 	struct bm_dev_list *bmdev_list;
 
-	dev_count++;
-	/* record a reference in the bmdev list in bm_ctl */
-	bmci->dev_count = dev_count;
+	if (ctl == NULL || bmdi == NULL)
+		return -EINVAL;
+
+	/* Allocate before touching the counters so failure is a no-op. */
 	bmdev_list = kmalloc(sizeof(struct bm_dev_list), GFP_KERNEL);
 	if (!bmdev_list)
 		return -ENOMEM;
 	bmdev_list->bmdi = bmdi;
-	list_add(&bmdev_list->list, &bmci->bm_dev_list);
+
+	mutex_lock(&bmci_lock);
+	if (ctl != bmci) {
+		/* bmci was torn down concurrently; do not touch freed state. */
+		mutex_unlock(&bmci_lock);
+		kfree(bmdev_list);
+		return -ENODEV;
+	}
+	list_add(&bmdev_list->list, &ctl->bm_dev_list);
+	ctl->dev_count++;
+	dev_count = ctl->dev_count;
+	mutex_unlock(&bmci_lock);
 	return 0;
 }
 
-int bmdrv_ctrl_del_dev(struct bm_ctrl_info *bmci, struct bm_device_info *bmdi)
+int bmdrv_ctrl_del_dev(struct bm_ctrl_info *ctl, struct bm_device_info *bmdi)
 {
 	struct bm_dev_list *bmdev_list, *tmp;
+	bool found = false;
 
-	dev_count--;
-	bmci->dev_count = dev_count;
-	list_for_each_entry_safe(bmdev_list, tmp, &bmci->bm_dev_list, list) {
+	if (ctl == NULL)
+		return 0;
+
+	mutex_lock(&bmci_lock);
+	if (ctl != bmci) {
+		mutex_unlock(&bmci_lock);
+		return -ENODEV;
+	}
+	list_for_each_entry_safe(bmdev_list, tmp, &ctl->bm_dev_list, list) {
 		if (bmdev_list->bmdi == bmdi) {
 			list_del(&bmdev_list->list);
 			kfree(bmdev_list);
+			found = true;
+			break;
 		}
 	}
-	return 0;
+	if (found && ctl->dev_count > 0) {
+		ctl->dev_count--;
+		dev_count = ctl->dev_count;
+	}
+	mutex_unlock(&bmci_lock);
+	return found ? 0 : -ENODEV;
 }
 
 static int bmctl_get_bus_id(struct bm_device_info *bmdi)
@@ -81,49 +141,52 @@ static int bmctl_get_bus_id(struct bm_device_info *bmdi)
 #endif
 }
 
-struct bm_device_info *bmctl_get_bmdi(struct bm_ctrl_info *bmci, int dev_id)
+struct bm_device_info *bmctl_get_bmdi(struct bm_ctrl_info *ctl, int dev_id)
 {
-	struct bm_dev_list *pos, *tmp;
-	struct bm_device_info *bmdi;
+	struct bm_dev_list *pos;
+	struct bm_device_info *bmdi = NULL;
 
-	if (dev_id >= bmci->dev_count) {
+	if (ctl == NULL || dev_id < 0) {
 		pr_err("bmdrv: invalid device id %d!\n", dev_id);
 		return NULL;
 	}
-	list_for_each_entry_safe(pos, tmp, &bmci->bm_dev_list, list) {
-		bmdi = pos->bmdi;
-		if (bmdi->dev_index == dev_id)
-			return bmdi;
+
+	mutex_lock(&bmci_lock);
+	if (ctl != bmci) {
+		/* bmci was torn down concurrently; do not walk freed state. */
+		mutex_unlock(&bmci_lock);
+		pr_err("bmdrv: control device is gone!\n");
+		return NULL;
 	}
-	pr_err("bmdrv: bmdi not found!\n");
-	return NULL;
+	list_for_each_entry(pos, &ctl->bm_dev_list, list) {
+		if (pos->bmdi != NULL && pos->bmdi->dev_index == dev_id) {
+			bmdi = pos->bmdi;
+			break;
+		}
+	}
+	mutex_unlock(&bmci_lock);
+
+	if (bmdi == NULL)
+		pr_err("bmdrv: bmdi not found!\n");
+	return bmdi;
 }
 
 struct bm_device_info *bmctl_get_card_bmdi(struct bm_device_info *bmdi)
 {
 #ifndef SOC_MODE
-	int dev_id = 0;
+	struct bm_card *bmcd;
+	int chip_index;
 
-	if ((bmdi->misc_info.domain_bdf & 0x7) == 0x0)
-		return bmdi;
-
-	if ((bmdi->misc_info.domain_bdf & 0x7) == 0x1
-		|| (bmdi->misc_info.domain_bdf & 0x7) == 0x2) {
-		if ((bmdi->misc_info.domain_bdf & 0x7) == 0x1)
-			dev_id = bmdi->dev_index - 1;
-
-		if ((bmdi->misc_info.domain_bdf & 0x7) == 0x2)
-			dev_id = bmdi->dev_index - 2;
-
-		if (dev_id < 0 || dev_id >= 0xff) {
-			pr_err("bmctl_get_card_bmdi fail, dev_id = 0x%x\n", dev_id);
-			return NULL;
-		}
-
-		return bmctl_get_bmdi(bmci, dev_id);
-	}
-
-	return NULL;
+	if (bmdi == NULL)
+		return NULL;
+	bmcd = bmdi->bmcd;
+	if (bmcd == NULL)
+		return NULL;
+	/* chip_index, not dev_index arithmetic, identifies the chip on a card. */
+	chip_index = bmdi->cinfo.chip_index;
+	if (chip_index < 0 || chip_index >= BM_MAX_CHIP_NUM_PER_CARD)
+		return NULL;
+	return bmcd->card_bmdi[chip_index];
 #else
 	return bmdi;
 #endif
@@ -600,44 +663,41 @@ int bmctl_ioctl_set_ecc(struct bm_ctrl_info *bmci, unsigned long arg)
 int bmctl_ioctl_recovery(struct bm_ctrl_info *bmci, unsigned long arg)
 {
 	int dev_id = arg & 0xff;
-	int func_num = 0x0;
 	int i = 0x0;
 	struct pci_bus *root_bus;
 	struct bm_device_info *bmdi = bmctl_get_bmdi(bmci, dev_id);
 	struct bm_device_info *bmdi_1 =  NULL;
 	struct bm_device_info *bmdi_2 =  NULL;
+	struct bm_card *bmcd;
+	struct bm_device_info *chips[3];
+	int chip_cnt = 0;
 
 	if (!bmdi)
 		return -ENODEV;
 
 	if ((BM1684_BOARD_TYPE(bmdi) == BOARD_TYPE_SC5_PLUS) ||
         (BM1684_BOARD_TYPE(bmdi) == BOARD_TYPE_SC7_PLUS)) {
-		func_num = bmdi->misc_info.domain_bdf&0x7;
-		if (func_num == 0) {
-			bmdi = bmctl_get_bmdi(bmci, dev_id);
-			bmdi_1 =  bmctl_get_bmdi(bmci, dev_id + 1);
-			bmdi_2 =  bmctl_get_bmdi(bmci, dev_id + 2);
-
-			if (bmdi_2 == NULL || bmdi_1 == NULL || bmdi == NULL)
-				return -ENODEV;
+		/*
+		 * SC5+/SC7+ cards consist of three chips. Resolve them through
+		 * the card's chip table instead of dev_id +/- 1/2 arithmetic,
+		 * which breaks as soon as dev_index is sparse.
+		 */
+		bmcd = bmdi->bmcd;
+		if (bmcd == NULL)
+			return -ENODEV;
+		for (i = 0; i < bmcd->chip_num && i < BM_MAX_CHIP_NUM_PER_CARD; i++) {
+			if (bmcd->card_bmdi[i] == NULL)
+				continue;
+			if (chip_cnt == ARRAY_SIZE(chips))
+				break;
+			chips[chip_cnt++] = bmcd->card_bmdi[i];
 		}
+		if (chip_cnt < ARRAY_SIZE(chips))
+			return -ENODEV;
 
-		if (func_num == 1) {
-			bmdi = bmctl_get_bmdi(bmci, dev_id - 1);
-			bmdi_1 =  bmctl_get_bmdi(bmci, dev_id);
-			bmdi_2 =  bmctl_get_bmdi(bmci, dev_id + 1);
-
-			if (bmdi_2 == NULL || bmdi_1 == NULL || bmdi == NULL)
-				return -ENODEV;
-		}
-
-		if (func_num == 2) {
-			bmdi = bmctl_get_bmdi(bmci, dev_id - 2);
-			bmdi_1 =  bmctl_get_bmdi(bmci, dev_id - 1);
-			bmdi_2 =  bmctl_get_bmdi(bmci, dev_id);
-			if (bmdi_2 == NULL || bmdi_1 == NULL || bmdi == NULL)
-				return -ENODEV;
-		}
+		bmdi = chips[0];
+		bmdi_1 = chips[1];
+		bmdi_2 = chips[2];
 
 		if (BM1684_HW_VERSION(bmdi) == 0x0) {
 			pr_info("not support for sc5+ v1_0\n");

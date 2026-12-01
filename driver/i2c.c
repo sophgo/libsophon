@@ -1053,14 +1053,17 @@ int bm_gdmcu_readflash(struct bm_device_info *bmdi, int i2c_index, u8 *buf, size
 int bm_gdmcu_read(struct bm_device_info *bmdi, u8 *buf, size_t size, size_t offset)
 {
 	int32_t i2c_index = 0x1;
-	static int8_t is_end = 0;
 
-	if (bm_gdmcu_readflash(bmdi, i2c_index, buf, size, offset, is_end)) {
+	/* per-device read state, a new offset==0 read starts a new sequence */
+	if (offset == 0)
+		bmdi->gdmcu_read_end = 0;
+
+	if (bm_gdmcu_readflash(bmdi, i2c_index, buf, size, offset, bmdi->gdmcu_read_end)) {
 		pr_info("read flash data from mcu failed\n");
 		return -1;
 	}
 	if(offset != 0)
-		++is_end;
+		++bmdi->gdmcu_read_end;
 
 	return 0;
 }

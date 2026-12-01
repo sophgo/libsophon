@@ -42,6 +42,8 @@ struct bm_fw_entry {
 
 #define FW_ONESHOT_C2C  0x1
 
+#define BM_MAX_FW_ENTRIES  8
+
 struct chip_fw_map {
 	u32                    chip_id;
 	const char            *chip_name;

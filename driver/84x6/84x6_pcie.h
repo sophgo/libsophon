@@ -41,6 +41,16 @@
 #define BM84X6_PCIE_INIT_START		(0x1 << 0)	/* write 1 to kick off DDR/C2C init flow */
 #define BM84X6_PCIE_DDR_INITIALIZED	(0x1 << 17)	/* read 1 => init flow completed */
 
+/* PCIe EP unload/reset sequence, offsets into the card SYS_CTRL/TOP block
+ * (base 0x28100000), i.e. what top_reg_read()/top_reg_write() expect. */
+#define BM84X6_PCIE_TOP_LINK_HOLD_OFFSET	0x3a0	/* PCIE_REG_TOP_LINK_HOLD */
+#define BM84X6_PCIE_BOOT_REG_OFFSET		0x0d0	/* PCIE_BOOT_REG */
+#define BM84X6_PCIE_BOOT_SKIP_PCIEI		(0x1 << 1)	/* SKIP_PCIEI */
+#define BM84X6_TOP_ITCM_SWITCH_OFFSET		0x008	/* TOP_ITCM_SWITCH */
+#define BM84X6_TOP_ITCM_SWITCH_BIT5		(0x1 << 5)
+#define BM84X6_TOP_SW_RESET3_OFFSET		0x300c	/* TOP_SW_RESET3 */
+#define BM84X6_TOP_SW_RESET3_PCIE_BIT13		(0x1 << 13)	/* active-low EP reset */
+
 // C2C top register base
 #define C2C_TOP_REG_BASE                                    0x21790000
 
@@ -115,6 +125,8 @@
 
 void bm84x6_map_bar(struct bm_device_info *bmdi, struct pci_dev *pdev);
 void bm84x6_unmap_bar(struct bm_device_info *bmdi);
+bool bm84x6_pcie_slide_read32(struct bm_bar_info *bari, u64 address, u32 *val);
+bool bm84x6_pcie_slide_write32(struct bm_bar_info *bari, u64 address, u32 val);
 int bm84x6_setup_bar_dev_layout(struct bm_device_info *bmdi,
                                 BAR_LAYOUT_TYPE type);
 void bm84x6_pcie_calculate_cdma_max_payload(struct bm_device_info *bmdi);

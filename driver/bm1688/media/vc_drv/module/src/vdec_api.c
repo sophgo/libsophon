@@ -34,7 +34,7 @@
 #define MAX_DPB_NUM 31
 #define USERDATA_SIZE 1024
 #define MAX_WIDTH_AXI 4608
-#define MAX_VDEC_HANDLE 64 * MAX_NUM_SOPHON_SOC
+#define MAX_VDEC_HANDLE (VDEC_MAX_CHN_NUM * MAX_NUM_SOPHON_SOC)
 extern wait_queue_head_t *tVdecWaitQueue;
 
 typedef struct _src_info {
@@ -125,9 +125,15 @@ static int thread_decode(void *param);
 int vdec_init_handle_pool(int soc_idx)
 {
     int i;
-    int start_idx = soc_idx * MAX_NUM_VPU_CORE_CHIP + 1;
-    int end_idx = (soc_idx + 1) * MAX_NUM_VPU_CORE_CHIP;
+    int start_idx;
+    int end_idx;
     char thread_name[32] = {0};
+
+    if (soc_idx < 0 || soc_idx >= MAX_NUM_SOPHON_SOC)
+        return -1;
+
+    start_idx = soc_idx * MAX_NUM_VPU_CORE_CHIP + 1;
+    end_idx = (soc_idx + 1) * MAX_NUM_VPU_CORE_CHIP;
 
     for (i=start_idx; i<end_idx; i++) {
         core_idx[i] = i;
@@ -159,6 +165,10 @@ int vdec_insert_handle(DECODER_HANDLE *pst_handle)
 {
     if (pst_handle == NULL)
         return -1;
+    if (pst_handle->core_idx < 0 || pst_handle->core_idx >= MAX_NUM_VPU_CORE)
+        return -1;
+    if (pst_handle->channel_index < 0 || pst_handle->channel_index >= MAX_VDEC_HANDLE)
+        return -1;
 
     mutex_lock(&vdec_handle_pool[pst_handle->core_idx].handle_mutex);
     vdec_handle_pool[pst_handle->core_idx].handle[pst_handle->channel_index] = pst_handle;
@@ -170,6 +180,10 @@ int vdec_insert_handle(DECODER_HANDLE *pst_handle)
 int vdec_remove_handle(DECODER_HANDLE *pst_handle)
 {
     if (pst_handle == NULL)
+        return -1;
+    if (pst_handle->core_idx < 0 || pst_handle->core_idx >= MAX_NUM_VPU_CORE)
+        return -1;
+    if (pst_handle->channel_index < 0 || pst_handle->channel_index >= MAX_VDEC_HANDLE)
         return -1;
 
     mutex_lock(&vdec_handle_pool[pst_handle->core_idx].handle_mutex);
@@ -186,6 +200,11 @@ DECODER_HANDLE *vdec_get_handle(int core_idx, int chn_idx)
 {
     DECODER_HANDLE *pst_handle;
 
+    if (core_idx < 0 || core_idx >= MAX_NUM_VPU_CORE)
+        return NULL;
+    if (chn_idx < 0 || chn_idx >= MAX_VDEC_HANDLE)
+        return NULL;
+
     mutex_lock(&vdec_handle_pool[core_idx].handle_mutex);
     pst_handle = vdec_handle_pool[core_idx].handle[chn_idx];
     mutex_unlock(&vdec_handle_pool[core_idx].handle_mutex);
@@ -196,6 +215,9 @@ DECODER_HANDLE *vdec_get_handle(int core_idx, int chn_idx)
 int vdec_get_handle_count(int core_idx)
 {
     int count;
+
+    if (core_idx < 0 || core_idx >= MAX_NUM_VPU_CORE)
+        return -1;
 
     mutex_lock(&vdec_handle_pool[core_idx].handle_mutex);
     count = vdec_handle_pool[core_idx].handle_count;

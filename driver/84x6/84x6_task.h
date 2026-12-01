@@ -34,6 +34,9 @@ typedef struct bm_kernel_info_t {
     struct bm_device_info *bmdi;
     char filename[NUM_HWQS][BMDEV_84X6_DUMP_FILENAME_LEN];
     bm_hw_q_info hw_q_info[NUM_HWQS];
+    u64 previous_done_count[NUM_HWQS];
+    bool mbox_owns_completion;
+    int last_bound_hwq_idx;
 } bm_kernel_info;
 
 
@@ -52,7 +55,7 @@ int bmdev_kernel_kfifo_free_count(struct bm_device_info *bmdi, int idx);
 int bm84x6_task_init(struct bm_device_info *bmdi, en_tsh_mode mode);
 int bm84x6_task_deinit(struct bm_device_info *bmdi);
 void bmdev_mbox_complete_hwq(struct bm_device_info *bmdi, int hwq_idx);
-void bmdev_mbox_take_completion(int on);
+void bmdev_mbox_take_completion(struct bm_device_info *bmdi, int on);
 irqreturn_t bmdev_tsh_irq_handler(int irq, void *data);
 
 

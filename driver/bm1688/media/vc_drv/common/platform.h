@@ -32,7 +32,10 @@ typedef enum {
     extern int pcie_memcpy_d2s(int soc_idx, void *dst, uint64_t src, uint32_t size);
     extern int pcie_memcpy_c2c(int soc_idx, uint64_t dst, uint64_t src, uint32_t size);
 
-    #define MAX_NUM_SOPHON_SOC                                      8
+    /* Each BM1688 PCIe card can expose up to two chip device indices. */
+    #define MAX_NUM_SOPHON_PCIE_CARDS                               32
+    #define MAX_NUM_SOPHON_CHIPS_PER_CARD                           2
+    #define MAX_NUM_SOPHON_SOC (MAX_NUM_SOPHON_PCIE_CARDS * MAX_NUM_SOPHON_CHIPS_PER_CARD)
     #define platform_readl(soc_idx, phys_addr, virt_addr)           pcie_read_reg(soc_idx, phys_addr)
     #define platform_writel(soc_idx, phys_addr, virt_addr, data)    pcie_write_reg(soc_idx, phys_addr, data)
 #endif

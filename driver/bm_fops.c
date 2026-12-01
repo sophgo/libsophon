@@ -1720,14 +1720,24 @@ static long bmdev_ctl_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	case BMCTL_GET_CARD_INFO:
 	{
 		struct bm_card bmcd;
-		if (copy_from_user(&bmcd, (struct bm_card __user *)arg, sizeof(struct bm_card))) {
-			return -EINVAL;
-		}
+		struct bm_card __user *ubmcd = (struct bm_card __user *)arg;
+		int card_index;
+
+		/*
+		 * Do not copy the whole kernel struct across the UAPI boundary:
+		 * only card_index/chip_num/dev_start_index are part of the
+		 * contract. See the TODO in bm_get_card_info().
+		 */
+		if (get_user(card_index, &ubmcd->card_index))
+			return -EFAULT;
+		memset(&bmcd, 0, sizeof(bmcd));
+		bmcd.card_index = card_index;
 		ret = bm_get_card_info(&bmcd);
-		if (ret != 0) {
-			return -ENODEV;
-		}
-		ret = copy_to_user((struct bm_card __user *)arg, &bmcd, sizeof(struct bm_card));
+		if (ret != 0)
+			return ret;
+		if (put_user(bmcd.chip_num, &ubmcd->chip_num) ||
+		    put_user(bmcd.dev_start_index, &ubmcd->dev_start_index))
+			return -EFAULT;
 		break;
 	}
 
@@ -1760,14 +1770,30 @@ static const struct file_operations bmdev_ctl_fops = {
 
 int bmdev_register_device(struct bm_device_info *bmdi)
 {
+	int ret;
+
 	bmdi->devno = MKDEV(MAJOR(bm_devno_base), MINOR(bm_devno_base) + bmdi->dev_index);
 	bmdi->dev = device_create(bmdrv_class_get(), bmdi->parent, bmdi->devno, NULL,
 			"%s%d", BM_CDEV_NAME, bmdi->dev_index);
+	if (IS_ERR(bmdi->dev)) {
+		ret = PTR_ERR(bmdi->dev);
+		bmdi->dev = NULL;
+		pr_err("bmdev: device_create for %s%d failed %d\n",
+			BM_CDEV_NAME, bmdi->dev_index, ret);
+		return ret;
+	}
 
 	cdev_init(&bmdi->cdev, &bmdev_fops);
 
 	bmdi->cdev.owner = THIS_MODULE;
-	cdev_add(&bmdi->cdev, bmdi->devno, 1);
+	ret = cdev_add(&bmdi->cdev, bmdi->devno, 1);
+	if (ret) {
+		pr_err("bmdev: cdev_add for %s%d failed %d\n",
+			BM_CDEV_NAME, bmdi->dev_index, ret);
+		device_destroy(bmdrv_class_get(), bmdi->devno);
+		bmdi->dev = NULL;
+		return ret;
+	}
 
 	dev_set_drvdata(bmdi->dev, bmdi);
 
@@ -1785,12 +1811,27 @@ int bmdev_unregister_device(struct bm_device_info *bmdi)
 
 int bmdev_ctl_register_device(struct bm_ctrl_info *bmci)
 {
+	int ret;
+
 	bmci->devno = MKDEV(MAJOR(bm_ctl_devno_base), MINOR(bm_ctl_devno_base));
 	bmci->dev = device_create(bmdrv_class_get(), NULL, bmci->devno, NULL,
 			"%s", BMDEV_CTL_NAME);
+	if (IS_ERR(bmci->dev)) {
+		ret = PTR_ERR(bmci->dev);
+		bmci->dev = NULL;
+		pr_err("bmdev: device_create for %s failed %d\n", BMDEV_CTL_NAME, ret);
+		return ret;
+	}
+
 	cdev_init(&bmci->cdev, &bmdev_ctl_fops);
 	bmci->cdev.owner = THIS_MODULE;
-	cdev_add(&bmci->cdev, bmci->devno, 1);
+	ret = cdev_add(&bmci->cdev, bmci->devno, 1);
+	if (ret) {
+		pr_err("bmdev: cdev_add for %s failed %d\n", BMDEV_CTL_NAME, ret);
+		device_destroy(bmdrv_class_get(), bmci->devno);
+		bmci->dev = NULL;
+		return ret;
+	}
 
 	dev_set_drvdata(bmci->dev, bmci);
 
