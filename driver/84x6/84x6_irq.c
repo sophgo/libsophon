@@ -94,7 +94,7 @@ void bm84x6_pcie_msi_irq_enable(struct pci_dev *pdev,
     //keep msi user data
     REG_WRITE32(msi_ctrl_base, 0x14, msi_data);
 
-    REG_WRITE32(msi_ctrl_base, 0, 0x2645);
+    REG_WRITE32(msi_ctrl_base, 0, 0x645);
 }
 
 void bm84x6_enable_intc_irq(struct bm_device_info *bmdi, int irq_num,

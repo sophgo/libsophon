@@ -156,6 +156,7 @@ struct bm_bar_info {
 	u64 bar0_len;
 	void __iomem *bar0_vaddr;
 	u64 bar1_start;
+	u64 bar1_iatu_base;	/* BAR1 base seen by the endpoint iATU */
 	u64 bar1_dev_start;
 	u64 bar1_len;
 	void __iomem *bar1_vaddr;
@@ -209,6 +210,8 @@ struct bm_bar_info {
 	void __iomem *bar0_vaddr;
 
 	u64 bar1_start;
+	u64 bar1_iatu_base;	/* BAR1 base seen by the endpoint iATU; differs
+				 * from bar1_start for function > 0 */
 	u64 bar1_len;		//for backforward.
 	u64 bar1_dev_start;
 	struct bm_bar_part bar1_part_info[PCIE_BAR1_PART_MAX];

@@ -340,6 +340,12 @@ void bm84x6_map_bar(struct bm_device_info *bmdi, struct pci_dev *pdev)
     /* [3] clear stale iATU entries from warm reset / reload */
     bm84x6_unmap_bar(bmdi);
 
+    /* bar1_start is the base the endpoint's inbound iATU must match.  It is
+     * the host BAR1 resource for function 0, but the fixed downstream BAR1
+     * bus address for function > 0; bar_info.bar1_start holds the host
+     * resource, so keep the iATU base separately for the slide windows. */
+    bari->bar1_iatu_base = bar1_start;
+
     /* [3b] arm the two sliding windows and install the per-chip accessors.
      * The iATU entries themselves are programmed lazily by
      * bm84x6_pcie_slide_read32()/write32() on the first access; ~0ULL means
@@ -362,7 +368,7 @@ void bm84x6_map_bar(struct bm_device_info *bmdi, struct pci_dev *pdev)
     for (index = 0; index < PCIE_BAR1_PART_MAX; index++) {
         if (bari->bar1_part_info[index].len == 0)
             continue;
-        base_addr = bar1_start + bari->bar1_part_info[index].offset;
+        base_addr = bari->bar1_iatu_base + bari->bar1_part_info[index].offset;
         REG_WRITE32(atu_base_addr, PCIE_IB_IATU_LWR_BASE_ADDR(index), (u32) (base_addr & 0xffffffff));
         REG_WRITE32(atu_base_addr, PCIE_IB_IATU_UPPER_BASE_ADDR(index), base_addr >> 32);
         REG_WRITE32(atu_base_addr, PCIE_IB_IATU_LIMIT_ADDR(index), (u32) ((base_addr & 0xffffffff) + bari->bar1_part_info[index].len - 1));
@@ -549,6 +555,7 @@ void bm84x6_unmap_bar(struct bm_device_info *bmdi)
 
     /* Disarm the sliding windows: addresses from the removed static parts
      * must not reprogram iATU after the inbound windows are torn down. */
+    bari->bar1_iatu_base = 0;
     bari->slide_read32 = NULL;
     bari->slide_write32 = NULL;
     bari->slide_win[0].len = 0;
@@ -583,7 +590,7 @@ static void bm84x6_slide_program(struct bm_bar_info *bari,
 	if (win->target == target)
 		return;
 
-	base_addr = bari->bar1_start + win->offset;
+	base_addr = bari->bar1_iatu_base + win->offset;
 	limit_addr = base_addr + win->len - 1;
 
 	atu_base_addr = bari->bar0_vaddr + BM84X6_OFFSET_PCIE_iATU;
