@@ -56,6 +56,7 @@ typedef enum bm_runtime_flag_e {
   BM_RUNTIME_FREE_COEFF = 1 << 4,     /*bit4: 0,keep coeff in memory; 1,free coeff when bmodel is released*/
   BM_RUNTIME_NEURON_MEM_IN_PRE_ALLOC = 1 << 5, /*bit5: 0,alloc neuron_mem in load_bmodel; 1,alloc in pre_alloc or launch*/
   BM_RUNTIME_YIELD_TO_KERNEL_TASK = 1 << 6, /*bit6: 0,no yield; 1,wait tpu kernel task done before each subnet api*/
+  BM_RUNTIME_NEURON_MEM_IN_LOAD_BMODEL = 1 << 7, /*bit7: 0(default),alloc neuron_mem in pre_alloc/launch; 1,alloc in load_bmodel. Reserved for other customers (BM1688); the current key customer does not use it*/
 } bm_runtime_flag_t;
 
 /* flags for addr_mode */

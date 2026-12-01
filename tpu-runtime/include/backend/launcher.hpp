@@ -106,6 +106,12 @@ typedef struct tpu_net_info{
   /// neuron start addr
   std::vector<uint64_t> neuron_start_addr;
   std::vector<uint64_t> neuron_size;
+  /// 核心绑定 neuron（BMRT_CORE_FIXED_NEURON）的 api 布局标志：
+  /// 为 true 时包里多写一个 neuron_size（u64），固件据此按物理核选槽
+  /// （base + 槽号 * neuron_size）。单子网 stage 使用该布局；多子网 stage
+  /// 改为每个 host 线程租一块 neuron，必须保持 legacy 的 8 word 尾部
+  /// （固件的 neuron_delta 保持 0）。
+  bool core_fixed_neuron = false;
   int32_t do_allreduce = 0;
   tpu_kernel_allreduce_1684x_t allreduce_param;
   int32_t addr_mode;

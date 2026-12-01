@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>bm1688 demo_mixed_inference 使用说明</title>
+<style>
+  :root {
+    --fg: #1f2430; --muted: #5b6472; --line: #d9dee6; --bg: #ffffff;
+    --code-bg: #f5f7fa; --term-bg: #171b24; --term-fg: #d7e0ea;
+    --accent: #0f62c4; --ok: #0a7d3f; --warn: #b45309; --bad: #b3261e;
+    --chip-soc: #0e7490; --chip-cmodel: #7c3aed;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, "Segoe UI", "Noto Sans CJK SC", "PingFang SC",
+                 "Microsoft YaHei", sans-serif;
+    color: var(--fg); background: var(--bg);
+    margin: 0; line-height: 1.65; font-size: 15px;
+  }
+  .wrap { max-width: 1000px; margin: 0 auto; padding: 40px 28px 80px; }
+  h1 { font-size: 30px; border-bottom: 3px solid var(--accent); padding-bottom: 12px; margin: 0 0 6px; }
+  .subtitle { color: var(--muted); margin-bottom: 28px; }
+  h2 { font-size: 22px; margin-top: 48px; padding-left: 10px; border-left: 4px solid var(--accent); }
+  h3 { font-size: 17px; margin-top: 28px; }
+  table { border-collapse: collapse; width: 100%; margin: 14px 0; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 7px 10px; text-align: left; vertical-align: top; }
+  th { background: #eef2f7; white-space: nowrap; }
+  tr:nth-child(even) td { background: #fafbfd; }
+  code {
+    font-family: "SF Mono", "JetBrains Mono", Consolas, "Courier New", monospace;
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 4px;
+    padding: 1px 5px; font-size: 13px; word-break: break-all;
+  }
+  pre {
+    background: var(--term-bg); color: var(--term-fg); border-radius: 8px;
+    padding: 14px 16px; overflow-x: auto; font-size: 13px; line-height: 1.55;
+    margin: 10px 0;
+  }
+  pre code { background: none; border: none; color: inherit; padding: 0; word-break: normal; }
+  .out { background: #f0f4f9; border: 1px solid var(--line); border-left: 4px solid var(--ok);
+         border-radius: 4px; padding: 10px 14px; font-size: 13.5px; margin: 10px 0; }
+  .note { background: #fff8e6; border: 1px solid #f0d896; border-radius: 6px; padding: 12px 16px; margin: 14px 0; }
+  .danger { background: #fdecea; border: 1px solid #f2b8b5; border-radius: 6px; padding: 12px 16px; margin: 14px 0; }
+  .chip { display: inline-block; font-size: 12px; font-weight: 600; border-radius: 20px;
+          padding: 1px 10px; margin-right: 4px; color: #fff; vertical-align: 1px; }
+  .chip.soc { background: var(--chip-soc); }
+  .chip.cmodel { background: var(--chip-cmodel); }
+  .chip.ok { background: var(--ok); }
+  .case { border: 1px solid var(--line); border-radius: 8px; padding: 16px 20px; margin: 16px 0; background: #fff; }
+  .case h4 { margin: 0 0 6px; font-size: 15.5px; }
+  .case h4 .idx { color: var(--accent); font-family: monospace; margin-right: 8px; }
+  .meta { font-size: 13px; color: var(--muted); margin: 6px 0 4px; }
+  .toc { background: #f5f8fc; border: 1px solid var(--line); border-radius: 8px; padding: 16px 24px; }
+  .toc a { color: var(--accent); text-decoration: none; }
+  .toc a:hover { text-decoration: underline; }
+  .toc ol { margin: 6px 0; padding-left: 22px; }
+  .footer { color: var(--muted); font-size: 13px; margin-top: 60px; border-top: 1px solid var(--line); padding-top: 16px; }
+  .k { color: #8fd3ff; } .g { color: #9ce29c; } .y { color: #f2d479; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>bm1688 demo_mixed_inference 使用说明</h1>
+<div class="subtitle">
+  混合负载推理 demo —— bmodel 推理 / tpu-kernel gemm / tpu-kernel binary 三种负载源任意组合并发。<br>
+  适用平台：BM1688 / tpulv6 <span class="chip soc">SoC 真机</span>
+  <span class="chip cmodel">cmodel</span>。
+</div>
+
+<div class="toc">
+  <b>目录</b>
+  <ol>
+    <li><a href="#overview">概述与架构</a></li>
+    <li><a href="#bundle">发布目录与运行方式</a></li>
+    <li><a href="#env">环境变量</a></li>
+    <li><a href="#params">参数参考</a></li>
+    <li><a href="#semantics">参数语义与生效规则</a></li>
+    <li><a href="#exit">退出码</a></li>
+    <li><a href="#limits">硬件与内存边界</a></li>
+    <li><a href="#cases">CLI 用例</a></li>
+    <li><a href="#verify">本板验证参考</a></li>
+    <li><a href="#faq">常见问题</a></li>
+  </ol>
+</div>
+
+<h2 id="overview">1. 概述与架构</h2>
+<p>
+程序从三个互相独立的负载源中任选子集并发执行：
+</p>
+<table>
+  <tr><th>负载源</th><th>接口</th><th>典型用途</th></tr>
+  <tr><td>bmodel</td><td><code>bmrt</code> + bmodel 文件</td><td>整网推理（如 yolov5s）</td></tr>
+  <tr><td>gemm</td><td><code>tpu_kernel_launch</code> + samples module</td><td>tpu-kernel 矩阵乘</td></tr>
+  <tr><td>binary</td><td>mode a：<code>tpu_kernel_launch</code>；mode b/c：<code>tpudnn</code></td><td>tpu-kernel 二元算子 / instruction cache</td></tr>
+</table>
+
+<p>
+每个启用的负载源有独立线程池；gemm 与 binary 的 tasks / interval 也各自独立。
+binary 有三种模式：
+</p>
+<table>
+  <tr><th>模式</th><th>执行方式</th><th>依赖</th></tr>
+  <tr><td><code>a</code></td><td>裸 <code>tpu_kernel_launch</code>（PIO），默认</td><td>samples kernel module</td></tr>
+  <tr><td><code>b</code></td><td>tpudnn 图捕获 + <b>device replay</b>（默认）；可显式切 host replay</td><td>tpudnn + cache backend + module</td></tr>
+  <tr><td><code>c</code></td><td>tpudnn 直调（inline desc / instruction cache）</td><td>tpudnn + cache backend + module</td></tr>
+</table>
+
+<div class="note">
+  bm1688 SoC 的 mode b 默认是 <b>device replay</b>：host 只发 type-4 subgraph wrapper，
+  由 C906 读取 device-resident nested batch 并派发。firmware 已在 batch entry/subgraph
+  解析前做 8-byte padding skip；host launcher 保留 de4a4b77 的 8-byte 对齐。
+</div>
+
+<h2 id="bundle">2. 发布目录与运行方式</h2>
+<p>发布 bundle 可直接运行；源码构建请使用统一入口
+<code>tpu-runtime/demo/scripts/build_demo_mixed.sh &lt;MODE&gt; &lt;CHIP&gt;</code>。</p>
+<h3>2.0 源码构建与 SDK 按需生成</h3>
+<table>
+  <tr><th>CHIP</th><th>应使用的工作区 / 分支</th><th>示例</th></tr>
+  <tr><td><code>bm1688</code></td><td><code>libsophon/tpu-runtime/demo</code>（<code>a2_dev</code> 或 <code>bm1688_ezviz_division5</code> 分支）</td><td><code>./scripts/build_demo_mixed.sh soc bm1688 build</code></td></tr>
+  <tr><td><code>mars3</code></td><td><code>libsophon/tpu-runtime/demo</code>（<code>mars3_dev</code> 分支）</td><td><code>./scripts/build_demo_mixed.sh cmodel mars3 build</code></td></tr>
+</table>
+<pre><code><span class="k"># 在 libsophon checkout（a2_dev 或 bm1688_ezviz_division5 分支）中构建 bm1688</span>
+cd libsophon/tpu-runtime/demo
+./scripts/build_demo_mixed.sh soc    bm1688 build
+./scripts/build_demo_mixed.sh cmodel bm1688 build
+
+<span class="k"># 在 libsophon checkout（mars3_dev 分支）中构建 mars3</span>
+cd libsophon/tpu-runtime/demo
+./scripts/build_demo_mixed.sh soc    mars3 build
+./scripts/build_demo_mixed.sh cmodel mars3 build</code></pre>
+<div class="note">
+SDK 不再要求提交 <code>demo/SDKs/</code> 下的 release 包。统一入口检测到
+当前 <code>MODE/CHIP</code> 所需 SDK 缺失时，会自动调用：
+<pre><code>./scripts/build_kernel_sdk.sh &lt;MODE&gt; &lt;CHIP&gt;</code></pre>
+该脚本从同级 <code>TPU1686/samples</code> 实时构建，并把 SDK 写回稳定目录：
+bm1688 为 <code>demo/SDKs/tpu-kernel-tpulv6_v3.1.7</code>，
+mars3 为 <code>demo/SDKs/tpu-kernel-tpulv8_v3.1.7</code>。
+</div>
+<div class="danger">
+<b>../libsophon 分支要求：</b>TPU1686 的 <code>scripts/envsetup.sh</code>
+会用 <code>../libsophon</code> 目录推导当前 libsophon checkout。该目录在你本地可能是指向
+<code>libsophon-&lt;branch&gt;</code> worktree 的软链，但在别人机器上就是普通的
+<code>libsophon</code> 仓库；所以脚本<b>按分支校验，不依赖目录名，也不会自动改软链</b>。
+统一入口和 <code>build_kernel_sdk.sh</code> 会执行
+<code>git -C ../libsophon rev-parse --abbrev-ref HEAD</code> 判断分支：
+<table>
+  <tr><th>构建命令</th><th>要求的 libsophon 分支</th></tr>
+  <tr><td><code>soc bm1688</code> / <code>cmodel bm1688</code></td><td><code>a2_dev</code> 或 <code>bm1688_ezviz_division5</code></td></tr>
+  <tr><td><code>soc mars3</code></td><td><code>mars3_dev</code></td></tr>
+  <tr><td><code>cmodel mars3</code></td><td><code>master</code></td></tr>
+</table>
+规则：分支匹配、或没有分支信息（分离头指针 / 非 git 目录）时打印当前信息后继续；
+分支不匹配时<b>报错退出</b>。请自行 checkout 目标分支，或把
+<code>../libsophon</code> 指向对应分支的 worktree。
+</div>
+
+<p>
+推荐使用干净发布目录
+<code>deploy_bm1686_device_replay/</code> 或对应 tar 包，目录内包含：
+</p>
+<table>
+  <tr><th>文件</th><th>作用</th></tr>
+  <tr><td><code>testTpudnnActive</code></td><td>官方 tpudnn active test，内嵌 bm1686 firmware</td></tr>
+  <tr><td><code>demo_mixed_inference</code></td><td>本 demo</td></tr>
+  <tr><td><code>libtpulv6_kernel_module.so</code></td><td>bm1688 RISC-V samples kernel module</td></tr>
+  <tr><td><code>libcache_backend.so</code></td><td>aarch64 instruction-cache codegen backend</td></tr>
+  <tr><td><code>libtpudnn.so</code></td><td>aarch64 tpudnn</td></tr>
+  <tr><td><code>libbmrt.so</code> / <code>libbmlib.so</code></td><td>推理运行时 / bmlib</td></tr>
+  <tr><td><code>run.sh</code></td><td>统一设置环境并运行</td></tr>
+</table>
+
+<h3>2.1 推荐：run.sh</h3>
+<pre><code>cd /home/linaro/bm1686_bundle_release
+
+<span class="k"># testTpudnnActive -c 1（使用内嵌 firmware，不加载 samples module）</span>
+./run.sh test
+
+<span class="k"># demo，mode b device replay</span>
+./run.sh demo --gemm-threads 0 --binary-threads 1 --binary-tasks 3 --binary-mode b
+
+<span class="k"># test -c1 + demo mode a/b/c</span>
+./run.sh all
+
+<span class="k"># bmodel（可选）</span>
+./run.sh bmodel ~/yolov5s_b40_bm1688_int8_sym_1c.bmodel
+</code></pre>
+
+<p><code>run.sh</code> 会：</p>
+<ul>
+  <li>设置 <code>LD_LIBRARY_PATH=$PWD</code>；</li>
+  <li>test 时 <b>unset</b> <code>TPU_KERNEL_MODULE_PATH</code>，让 test 使用内嵌 firmware；</li>
+  <li>demo 时设置 <code>TPU_KERNEL_MODULE_PATH=$PWD/libtpulv6_kernel_module.so</code>；</li>
+  <li>设置 <code>TPU_CACHE_BACKEND=$PWD/libcache_backend.so</code>；</li>
+  <li>unset <code>TPU_GRAPH_HOST_REPLAY</code>，保证 mode b 走 device replay。</li>
+</ul>
+
+<h3>2.2 直接运行 demo</h3>
+<pre><code>cd /home/linaro/bm1686_bundle_release
+export LD_LIBRARY_PATH=$PWD
+export TPU_KERNEL_MODULE_PATH=$PWD/libtpulv6_kernel_module.so
+export TPU_CACHE_BACKEND=$PWD/libcache_backend.so
+unset TPU_GRAPH_HOST_REPLAY
+
+./demo_mixed_inference \
+  --bmodel ~/yolov5s_b40_bm1688_int8_sym_1c.bmodel \
+  --gemm-threads 1 --gemm-tasks 8 \
+  --binary-threads 1 --binary-tasks 3 --binary-mode b
+</code></pre>
+
+<h3>2.3 testTpudnnActive -c 1</h3>
+<pre><code>cd /home/linaro/bm1686_bundle_release
+export LD_LIBRARY_PATH=$PWD
+export TPU_CACHE_BACKEND=$PWD/libcache_backend.so
+unset TPU_KERNEL_MODULE_PATH TPU_GRAPH_HOST_REPLAY
+./testTpudnnActive -c 1
+</code></pre>
+
+<h2 id="env">3. 环境变量</h2>
+<table>
+  <tr><th>变量</th><th>何时需要</th><th>说明</th></tr>
+  <tr><td><code>LD_LIBRARY_PATH</code></td><td>始终</td><td>包含 libbmrt / libbmlib / libtpudnn / libcache_backend 所在目录</td></tr>
+  <tr><td><code>TPU_KERNEL_MODULE_PATH</code></td><td>demo 的 gemm / binary</td><td>samples-built <code>libtpulv6_kernel_module.so</code>；testTpudnnActive 不需要（它内嵌 firmware）</td></tr>
+  <tr><td><code>TPU_CACHE_BACKEND</code></td><td>binary mode b/c</td><td><code>libcache_backend.so</code>（instruction-cache codegen）</td></tr>
+  <tr><td><code>TPU_GRAPH_HOST_REPLAY</code></td><td>可选，仅 A/B 调试</td><td>不设置或 <code>0</code>：device replay；<code>1</code>：host replay。正式运行不要设置</td></tr>
+  <tr><td><code>TPUDNN_BATCH_HEX_DUMP</code></td><td>仅调试</td><td>release 版本已移除 hex dump，不需要设置</td></tr>
+</table>
+
+<div class="note">
+  bm1688 的 device 内存由 bmlib 分配，不使用 Mars3 的
+  <code>SOC_DDR_START_ADDR</code> / <code>CMODEL_MEMORY_SIZE</code>。
+  bmodel 路径由 bmrt 自行处理，不需要 <code>BMRUNTIME_USING_FIRMWARE</code>
+  （除非你的部署方案另有约定）。
+</div>
+
+<h2 id="params">4. 参数参考</h2>
+
+<h3>4.1 负载选择</h3>
+<table>
+  <tr><th>参数</th><th>缺省</th><th>说明</th></tr>
+  <tr><td><code>--bmodel &lt;path[:loops]&gt;</code></td><td>无，可重复</td><td>bmodel 文件；<code>:loops</code> 覆盖该文件的 <code>--loops</code></td></tr>
+  <tr><td><code>--bmodel-threads &lt;n&gt;</code></td><td>1</td><td>每个 bmodel 文件的线程数；0 禁用 bmodel</td></tr>
+  <tr><td><code>--gemm-threads &lt;n&gt;</code></td><td>1</td><td>gemm 线程数；0 禁用 gemm</td></tr>
+  <tr><td><code>--binary-threads &lt;n&gt;</code></td><td>0</td><td>binary 线程数；0 禁用 binary（默认关闭）</td></tr>
+  <tr><td><code>--loops &lt;n&gt;</code></td><td>1</td><td>bmodel 每线程循环次数</td></tr>
+</table>
+
+<h3>4.2 任务整形（gemm / binary 独立）</h3>
+<table>
+  <tr><th>参数</th><th>缺省</th><th>说明</th></tr>
+  <tr><td><code>--gemm-tasks &lt;n&gt;</code></td><td>8</td><td>每个 gemm 线程任务数</td></tr>
+  <tr><td><code>--gemm-interval-ms &lt;n&gt;</code></td><td>10</td><td>gemm 任务间隔（ms）</td></tr>
+  <tr><td><code>--binary-tasks &lt;n&gt;</code></td><td>8</td><td>每个 binary 线程任务数</td></tr>
+  <tr><td><code>--binary-interval-ms &lt;n&gt;</code></td><td>10</td><td>binary 任务间隔（ms）</td></tr>
+</table>
+
+<h3>4.3 gemm 形状与 dtype</h3>
+<table>
+  <tr><th>参数</th><th>缺省</th><th>说明</th></tr>
+  <tr><td><code>--m / --k / --n &lt;num&gt;</code></td><td>64</td><td>Y[m×n] = L[m×k] × R[k×n]</td></tr>
+  <tr><td><code>--dtype &lt;int8|bfp16|fp32&gt;</code></td><td>int8</td><td>int8 输入 int32 输出；bfp16/fp32 是否可用取决于 firmware，SoC 上未验证</td></tr>
+</table>
+
+<h3>4.4 binary 形状与模式</h3>
+<table>
+  <tr><th>参数</th><th>缺省</th><th>说明</th></tr>
+  <tr><td><code>--binary-mode &lt;a|b|c&gt;</code></td><td>a</td><td>a：裸 launch；b：图捕获 + device replay；c：tpudnn 直调</td></tr>
+  <tr><td><code>--binary-length &lt;n&gt;</code></td><td>1024</td><td>向量元素个数（bfp16）</td></tr>
+  <tr><td><code>--binary-op &lt;add|sub|mul&gt;</code></td><td>add</td><td>二元运算类型</td></tr>
+</table>
+
+<h3>4.5 通用</h3>
+<table>
+  <tr><th>参数</th><th>缺省</th><th>说明</th></tr>
+  <tr><td><code>--devid &lt;n&gt;</code></td><td>0</td><td>设备号</td></tr>
+  <tr><td><code>--core-id &lt;n&gt;</code></td><td>0</td><td>gemm / binary mode a 的目标 core（0/1）；mode b/c replay 不固定 core</td></tr>
+  <tr><td><code>--bmodel-core-id &lt;n&gt;</code></td><td>0</td><td>bmodel 的目标 core（0/1）</td></tr>
+  <tr><td><code>--no-check</code></td><td>关</td><td>跳过 gemm/binary 结果校验，仅测性能</td></tr>
+  <tr><td><code>--no-yield</code></td><td>关</td><td>关闭 bmrt yield-to-kernel-task，用于对照</td></tr>
+</table>
+
+<h2 id="semantics">5. 参数语义与生效规则</h2>
+<ul>
+  <li><b>三源任意子集</b>：bmodel / gemm / binary 独立开关；N=0 时打印提示并退出 0。</li>
+  <li><b>每源独立线程池</b>：bmodel 按文件计线程；gemm/binary 按 <code>--*-threads</code>。</li>
+  <li><b>tasks / interval 独立</b>：gemm 与 binary 互不影响。</li>
+  <li><b>启动横幅</b>：打印 <code>workload mix: bmodel: …, gemm: …, binary: … (mode x)</code>。</li>
+  <li><b>mode b 初始化</b>：main 线程串行完成 capture/instantiate，再启动 worker，避免 tpudnn 全局录制状态竞争。</li>
+  <li><b>校验</b>：每个 gemm/binary 线程在首个任务后回读校验；bmodel 不校验数值。</li>
+  <li><b>统计</b>：每线程输出 n/avg/min/p50/p99/max（ms）。</li>
+</ul>
+
+<h2 id="exit">6. 退出码</h2>
+<table>
+  <tr><th>退出码</th><th>含义</th></tr>
+  <tr><td>0</td><td>所有启用源完成且校验通过；或 N=0 空跑</td></tr>
+  <tr><td>1</td><td>参数错误、bmodel/module 加载失败、tpudnn 初始化失败、结果校验失败</td></tr>
+</table>
+
+<h2 id="limits">7. 硬件与内存边界</h2>
+<ul>
+  <li><b>bmodel 线程数受 device memory 限制</b>：每个线程独立 bmrt context + net copy；板端 carveout 约 75MB，yolov5s_bf16 单副本接近上限，通常只跑 1 线程。</li>
+  <li><b>binary length</b>：输入/输出各 <code>length×2</code> 字节（bfp16），大向量需确认 device 内存。</li>
+  <li><b>mode b</b>：首次 graph instantiate 有额外开销；后续 task 才是 replay 延迟。</li>
+  <li><b>mode b/c</b>：必须同时设置 <code>TPU_KERNEL_MODULE_PATH</code> 与 <code>TPU_CACHE_BACKEND</code>；否则 tpudnn 初始化/回放失败。</li>
+  <li><b>testTpudnnActive</b>：不要设置 <code>TPU_KERNEL_MODULE_PATH</code>，否则会覆盖内嵌 firmware。</li>
+</ul>
+
+<h2 id="cases">8. CLI 用例</h2>
+
+<div class="case"><h4><span class="idx">01</span>查看帮助</h4>
+<pre><code>./demo_mixed_inference --help</code></pre></div>
+
+<div class="case"><h4><span class="idx">02</span>全部禁用（空跑）</h4>
+<pre><code>./demo_mixed_inference --bmodel-threads 0 --gemm-threads 0 --binary-threads 0</code></pre>
+<div class="meta">应打印 workload mix 全 off，退出 0。</div></div>
+
+<div class="case"><h4><span class="idx">03</span>gemm 默认参数</h4>
+<pre><code>./demo_mixed_inference --bmodel-threads 0 --binary-threads 0</code></pre></div>
+
+<div class="case"><h4><span class="idx">04</span>gemm 指定 tasks / interval</h4>
+<pre><code>./demo_mixed_inference --bmodel-threads 0 --binary-threads 0 \
+  --gemm-tasks 16 --gemm-interval-ms 5</code></pre></div>
+
+<div class="case"><h4><span class="idx">05</span>gemm 多线程</h4>
+<pre><code>./demo_mixed_inference --bmodel-threads 0 --binary-threads 0 \
+  --gemm-threads 2 --gemm-tasks 8</code></pre></div>
+
+<div class="case"><h4><span class="idx">06</span>gemm 自定义尺寸</h4>
+<pre><code>./demo_mixed_inference --bmodel-threads 0 --binary-threads 0 \
+  --m 128 --k 128 --n 128 --gemm-tasks 4</code></pre></div>
+
+<div class="case"><h4><span class="idx">07b</span>bmodel 与 kernel 分核：bmodel core0，kernel core1</h4>
+<pre><code><span class="k"># bmodel 固定 core0，gemm/binary 固定 core1</span>
+./run.sh demo \
+  --bmodel ~/yolov5s_b40_bm1688_int8_sym_1c.bmodel --loops 1 \
+  --bmodel-core-id 0 \
+  --gemm-threads 1 --gemm-tasks 2 \
+  --binary-threads 1 --binary-tasks 3 --binary-mode b \
+  --core-id 1
+
+<span class="k"># 只跑 bmodel，指定 core</span>
+./run.sh demo --bmodel ~/yolov5s_b40_bm1688_int8_sym_1c.bmodel \
+  --loops 1 --bmodel-core-id 0 --gemm-threads 0 --binary-threads 0</code></pre>
+<div class="meta">bmodel 走 <code>bmrt_launch_tensor_multi_cores(core_list={bmodel_core_id})</code>；
+kernel 走 <code>tpu_kernel_launch_from_core(core_id)</code>。本板已验证 bmodel0 + kernel1
+（mode a/b）PASS。</div></div>
+
+<div class="case"><h4><span class="idx">07a</span>gemm / binary mode a 指定 core</h4>
+<pre><code><span class="k"># gemm 发到 core 0</span>
+./run.sh demo --bmodel-threads 0 --binary-threads 0   --gemm-tasks 4 --core-id 0
+
+<span class="k"># gemm 发到 core 1</span>
+./run.sh demo --bmodel-threads 0 --binary-threads 0   --gemm-tasks 4 --core-id 1
+
+<span class="k"># binary mode a 发到 core 1</span>
+./run.sh demo --bmodel-threads 0 --gemm-threads 0   --binary-threads 1 --binary-tasks 3 --binary-mode a --core-id 1</code></pre>
+<div class="meta">demo 内部同时设置 group-local core_id/core_idx=0 和
+msg_id=1<<core_id，并调用 tpu_kernel_launch_from_core；不要手工改成物理 core_id=1。</div></div>
+
+<div class="case"><h4><span class="idx">07</span>binary mode a（默认）</h4>
+<pre><code>./demo_mixed_inference --bmodel-threads 0 --gemm-threads 0 \
+  --binary-threads 1 --binary-tasks 8 --binary-mode a</code></pre></div>
+
+<div class="case"><h4><span class="idx">08</span>binary mode a 多线程</h4>
+<pre><code>./demo_mixed_inference --bmodel-threads 0 --gemm-threads 0 \
+  --binary-threads 2 --binary-tasks 8 --binary-mode a</code></pre></div>
+
+<div class="case"><h4><span class="idx">09</span>binary mode b：device replay（推荐）</h4>
+<pre><code>./run.sh demo --gemm-threads 0 \
+  --binary-threads 1 --binary-tasks 3 --binary-mode b</code></pre>
+<div class="meta">run.sh 已设置 module/cache backend 并 unset TPU_GRAPH_HOST_REPLAY。日志应为
+<code>mode b: device graph replay</code>。</div></div>
+
+<div class="case"><h4><span class="idx">10</span>binary mode b：host replay（仅 A/B 调试）</h4>
+<pre><code>TPU_GRAPH_HOST_REPLAY=1 ./run.sh demo --gemm-threads 0 \
+  --binary-threads 1 --binary-tasks 3 --binary-mode b</code></pre>
+<div class="meta">日志为 <code>mode b: host graph replay</code>。正式性能测试不要使用。</div></div>
+
+<div class="case"><h4><span class="idx">11</span>binary mode c：tpudnn 直调</h4>
+<pre><code>./run.sh demo --gemm-threads 0 \
+  --binary-threads 1 --binary-tasks 3 --binary-mode c</code></pre></div>
+
+<div class="case"><h4><span class="idx">12</span>binary 换运算</h4>
+<pre><code>./run.sh demo --gemm-threads 0 \
+  --binary-threads 1 --binary-tasks 4 --binary-mode b --binary-op mul</code></pre>
+<div class="meta">可选 <code>add</code> / <code>sub</code> / <code>mul</code>。</div></div>
+
+<div class="case"><h4><span class="idx">13</span>binary 大向量</h4>
+<pre><code>./run.sh demo --gemm-threads 0 \
+  --binary-threads 1 --binary-tasks 2 --binary-mode c --binary-length 65536</code></pre></div>
+
+<div class="case"><h4><span class="idx">14</span>gemm + binary 混合</h4>
+<pre><code>./run.sh demo --gemm-threads 1 --gemm-tasks 4 \
+  --binary-threads 1 --binary-tasks 3 --binary-mode b</code></pre></div>
+
+<div class="case"><h4><span class="idx">15</span>bmodel 单线程</h4>
+<pre><code>./run.sh demo --bmodel ~/yolov5s_b40_bm1688_int8_sym_1c.bmodel \
+  --loops 1 --gemm-threads 0 --binary-threads 0</code></pre></div>
+
+<div class="case"><h4><span class="idx">16</span>bmodel 的 :loops 后缀</h4>
+<pre><code>./run.sh demo \
+  --bmodel ~/yolov5s_b40_bm1688_int8_sym_1c.bmodel:5 \
+  --gemm-threads 0 --binary-threads 0</code></pre></div>
+
+<div class="case"><h4><span class="idx">17</span>bmodel 多文件</h4>
+<pre><code>./run.sh demo --bmodel model_a.bmodel --bmodel model_b.bmodel \
+  --bmodel-threads 1 --gemm-threads 0 --binary-threads 0</code></pre>
+<div class="meta">每个文件各自 1 线程；受 device 内存限制。</div></div>
+
+<div class="case"><h4><span class="idx">18</span>bmodel 2 线程（内存边界演示）</h4>
+<pre><code>./run.sh demo \
+  --bmodel ~/yolov5s_b40_bm1688_int8_sym_1c.bmodel \
+  --bmodel-threads 2 --gemm-threads 0 --binary-threads 0</code></pre>
+<div class="meta">可能因 device mem alloc 失败；失败是预期边界，不是 demo bug。</div></div>
+
+<div class="case"><h4><span class="idx">19</span>显式禁用 bmodel</h4>
+<pre><code>./run.sh demo \
+  --bmodel ~/yolov5s_b40_bm1688_int8_sym_1c.bmodel \
+  --bmodel-threads 0 --gemm-threads 0 --binary-threads 0</code></pre>
+<div class="meta">会打印 bmodel disabled note。</div></div>
+
+<div class="case"><h4><span class="idx">20</span>三源全开，mode a</h4>
+<pre><code>./run.sh demo \
+  --bmodel ~/yolov5s_b40_bm1688_int8_sym_1c.bmodel --loops 1 \
+  --gemm-threads 1 --gemm-tasks 2 \
+  --binary-threads 1 --binary-tasks 3 --binary-mode a</code></pre></div>
+
+<div class="case"><h4><span class="idx">21</span>三源全开，mode b device replay</h4>
+<pre><code>./run.sh demo \
+  --bmodel ~/yolov5s_b40_bm1688_int8_sym_1c.bmodel --loops 1 \
+  --gemm-threads 1 --gemm-tasks 2 \
+  --binary-threads 1 --binary-tasks 3 --binary-mode b</code></pre>
+<div class="meta">本板已验证 PASS，bmodel 约 338 ms/iter。</div></div>
+
+<div class="case"><h4><span class="idx">22</span>两算子不同节奏</h4>
+<pre><code>./run.sh demo --bmodel-threads 0 \
+  --gemm-threads 1 --gemm-tasks 8 --gemm-interval-ms 20 \
+  --binary-threads 1 --binary-tasks 8 --binary-interval-ms 5 --binary-mode b</code></pre></div>
+
+<div class="case"><h4><span class="idx">23</span>跳过校验，纯性能</h4>
+<pre><code>./run.sh demo --bmodel-threads 0 \
+  --gemm-threads 1 --gemm-tasks 16 \
+  --binary-threads 1 --binary-tasks 16 --binary-mode b --no-check</code></pre></div>
+
+<div class="case"><h4><span class="idx">24</span>yield 对照</h4>
+<pre><code>./run.sh demo --bmodel /path/model.bmodel --gemm-threads 0 --binary-threads 0 --no-yield</code></pre></div>
+
+<h2 id="verify">9. 本板验证参考</h2>
+<table>
+  <tr><th>用例</th><th>结果</th></tr>
+  <tr><td><code>./run.sh test</code>（testTpudnnActive -c 1）</td><td>PASS</td></tr>
+  <tr><td>mode a / b / c</td><td>PASS；mode b 为 device replay</td></tr>
+  <tr><td>bmodel yolov5s_b40</td><td>PASS，约 338 ms/iter（单线程）</td></tr>
+  <tr><td>bmodel + gemm + mode b</td><td>PASS，约 338 ms/iter</td></tr>
+</table>
+<div class="out">
+典型 mode b 输出：<br>
+<code>[mixed-inference] mode b: device graph replay</code><br>
+<code>[mixed-inference] binary check passed (length=1024 op=0)</code><br>
+<code>[mixed-inference] == PASS</code>
+</div>
+
+<h2 id="faq">10. 常见问题</h2>
+
+<h3>Q1：SoC 上 mode b 卡住？</h3>
+<p>确认使用的是包含 bm1686 padding skip 的 firmware，并确认 <code>run.sh</code> 没有设置
+<code>TPU_GRAPH_HOST_REPLAY</code>。当前 release 默认 device replay，日志应打印
+<code>device graph replay</code>。</p>
+
+<h3>Q2：mode b/c 报 module 或 cache backend 错误？</h3>
+<p>检查 <code>TPU_KERNEL_MODULE_PATH</code> 指向 samples module，
+<code>TPU_CACHE_BACKEND</code> 指向 <code>libcache_backend.so</code>；
+<code>LD_LIBRARY_PATH</code> 包含 libtpudnn/libbmlib/libbmrt。</p>
+
+<h3>Q3：testTpudnnActive -c 1 失败？</h3>
+<p>test 使用内嵌 firmware，必须 unset <code>TPU_KERNEL_MODULE_PATH</code>；
+并设置 <code>TPU_CACHE_BACKEND</code>。板子在前一次异常后建议重启再跑。</p>
+
+<h3>Q4：bmodel 2 线程报 device mem alloc failed？</h3>
+<p>正常边界：每个 bmodel 线程一份 net copy，板端 carveout 约 75MB，
+yolov5s_bf16 单副本已接近上限，通常只能 1 线程。</p>
+
+<h3>Q5：mode b host replay 和 device replay 区别？</h3>
+<p>device replay：一次 launch，C906 读取 device-resident nested batch；
+host replay：host 每次把 captured kernels 展开成 inline batch 再 launch。
+后者只用于 A/B 调试，性能不代表 device replay。</p>
+
+<h3>Q6：可以用 <code>--binary-mode b</code> 但不设 cache backend 吗？</h3>
+<p>不行。b/c 依赖 tpudnn + instruction-cache codegen backend；
+mode a 不需要 <code>TPU_CACHE_BACKEND</code>。</p>
+
+<div class="footer">
+  bm1688 / tpulv6 demo_mixed_inference 使用说明 ·
+  对应 release bundle <code>deploy_bm1686_device_replay</code> ·
+  设备验证环境：BM1688 SoC，Linux 5.10.4。
+</div>
+
+</div>
+</body>
+</html>

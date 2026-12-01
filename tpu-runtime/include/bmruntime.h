@@ -223,6 +223,16 @@ struct net_stage_t {
   vector<u64> ctx_borders;
   std::vector<bm_device_mem_u64_t> neuron_mem;
   std::vector<u64> neuron_size;
+  // 核心绑定 neuron（BMRT_CORE_FIXED_NEURON）：相邻物理核槽之间的步长
+  u64 neuron_slot_size = 0;
+  // 多子网 stage（BMRT_CORE_FIXED_NEURON 打开时）：一次推理的所有 subnet
+  // 必须共用同一块 neuron —— subnet 之间的中间 tensor 走 neuron 传递，编译期
+  // 把它们排在一整块连续区域里。因此这块 neuron 绑定的是 host 推理线程，而不是
+  // 物理核：固件会把一次推理的多个 subnet 派发到不同的物理核上执行。
+  // 分配推迟到 launch 时（每线程租约），api 包保持 legacy 的 8 word 尾部
+  // （固件 neuron_delta == 0）。
+  bool neuron_lease = false;
+  u64 neuron_lease_size = 0;
   vector<bm_coeff_info_t> coeff_info_v; // only for coeff info, no other use
   // for dynamic if bmodel combined
   u64 dynamic_coeff_offset;
@@ -585,6 +595,26 @@ protected:
   void malloc_net_memory(const net_ctx_t *net_ctx, net_stage_t *stage, uint32_t core_mask);
   void free_net_memory(const net_ctx_t* net_ctx);
   void update_net_context(const net_ctx_t* net_ctx, net_stage_t *stage, uint32_t core_mask);
+  // 多子网 stage（BMRT_CORE_FIXED_NEURON）用的“每 host 线程 neuron 租约”。
+  // 这里的“租约（lease）”指：每个 host 推理线程在 launch 时向 runtime 借一块
+  // neuron 内存，供本次推理的所有 subnet 共用（subnet 之间的中间 tensor 走
+  // neuron 传递）；同一线程下一次 launch 复用同一块（复用前先排空上一次尚未
+  // 完成的异步推理）；不同线程各借各的，互不共享，也不绑定物理核 —— 固件会
+  // 把一次推理的多个 subnet 派发到不同物理核上执行。
+  // 每个 (net, 线程) 一块，首次 launch 时懒分配，runtime 析构时释放。
+  // 返回 nullptr 表示设备内存分配失败（例如显存不足），调用方必须让本次
+  // launch 失败返回，而不是 abort。
+  struct NeuronLease {
+    bm_handle_t handle = nullptr;
+    bm_device_mem_u64_t mem{};
+    u64 size = 0;
+    bool dirty = false; // 本线程上一次 launch 可能还在飞（未排空）
+    u64 id = 0;
+    ~NeuronLease();
+  };
+  std::shared_ptr<NeuronLease> acquire_neuron_lease(net_ctx_t *net_ctx,
+                                                    int net_idx, u64 size);
+  void release_all_neuron_leases();
   void fill_net_info(net_ctx_t* net_ctx);
   void free_net_info(net_ctx_t* net_ctx);
   void update_net_middlebuf(net_ctx_t *net_ctx);
@@ -730,6 +760,20 @@ protected:
   // For neuron memory share
   u32 m_neuron_heap_mask;
   std::shared_ptr<KernelModule> kernel_modules[MAX_DEVICE_NUM];
+
+  // 多子网 stage 的 neuron 租约表（见 net_stage_t::neuron_lease）。
+  // key = (net 下标, host 线程 id)，一直保留到 bmrt_destroy。
+  struct NeuronLeaseKey {
+    int net_idx = 0;
+    std::thread::id tid;
+    bool operator<(const NeuronLeaseKey &o) const {
+      if (net_idx != o.net_idx) return net_idx < o.net_idx;
+      return tid < o.tid;
+    }
+  };
+  std::mutex m_neuron_lease_mutex;
+  std::map<NeuronLeaseKey, std::shared_ptr<NeuronLease>> m_neuron_leases;
+  std::atomic<u64> m_neuron_lease_seq{0};
 
  protected:
   /* functions for subnet */

@@ -3,6 +3,8 @@
  ****************************************************************************/
 
 #include "bmrt_test_inner.h"
+#include <map>
+#include <mutex>
 
 using std::thread;
 
@@ -149,6 +151,17 @@ static void free_test_data()
 /* test bmrt api */
 static void *g_bmrt = NULL;
 static bm_handle_t g_bm_handle = NULL;
+static bool g_lock_label = false;
+
+// cv84x6 runs a launch on any idle core and the runtime unlocks before the
+// hardware finishes, so threads sharing a label's neuron memory must hold this
+static std::mutex &label_mutex(const void *launch_unit, size_t label_idx)
+{
+  static std::mutex guard;
+  static std::map<std::pair<const void *, size_t>, std::mutex> mutexes;
+  std::lock_guard<std::mutex> lock(guard);
+  return mutexes[{launch_unit, label_idx}];
+}
 
 static void thread_entry_bmrt_load(int idx)
 {
@@ -238,6 +251,10 @@ static void thread_entry_bmrt_launch(int thread_id, launch_unit_t *launch_unit)
     std::shared_ptr<void*> output_datas_(new void*[output_num], std::default_delete<void*[]>());
     void** output_datas = output_datas_.get();
     #endif
+    std::unique_lock<std::mutex> label_lock;
+    if (g_lock_label) {
+      label_lock = std::unique_lock<std::mutex>(label_mutex(launch_unit, thread_id % core_lists.size()));
+    }
     if (TEST_CASE == "bmrt_launch_data") {
       #ifdef __linux__
       bm_shape_t output_shapes[output_num];
@@ -343,6 +360,9 @@ static void thread_entry_bmrt_launch(int thread_id, launch_unit_t *launch_unit)
       }
     }
 
+    if (label_lock) {
+      label_lock.unlock();
+    }
     bm_get_profile(g_bm_handle, &profile_end);
     unsigned long long tpu_time =
         (unsigned long long)(profile_end.tpu_process_time - profile_start.tpu_process_time);
@@ -463,6 +483,26 @@ static void test_bmrt_launch()
   }
 }
 
+static bool is_cv84x6()
+{
+  unsigned int chipid = 0;
+  return bm_get_chipid(g_bm_handle, &chipid) == BM_SUCCESS &&
+         (chipid == 0x1694 || chipid == 0x16940000 || chipid == 0x16862);
+}
+
+static void spread_threads_on_labels()
+{
+  unsigned int core_num = 0;
+  if (bm_get_tpu_scalar_num(g_bm_handle, &core_num) != BM_SUCCESS) {
+    return;
+  }
+  core_lists.clear();
+  for (int i = 0; i < (int)core_num && i < THREAD_NUM; ++i) {
+    core_lists.push_back({i});
+  }
+  BMRT_LOG(INFO, "threads take core_list labels 0..%d in turn", (int)core_lists.size() - 1);
+}
+
 static void bmrt_api_test_case()
 {
   // prepare test data
@@ -472,6 +512,12 @@ static void bmrt_api_test_case()
   bm_status_t ret = bm_dev_request(&g_bm_handle, DEV_ID);
   if (ret != BM_SUCCESS) {
     BMRT_LOG(FATAL, "bm_dev_request failed, ret:[%d]", ret);
+  }
+  if (TEST_CASE == "bmrt_multi_thread" && is_cv84x6()) {
+    if (default_core_list) {
+      spread_threads_on_labels();
+    }
+    g_lock_label = true;
   }
   if (PREALLOC_SIZE != 0) {
     ret = bm_malloc_device_byte(g_bm_handle, &prealloc_mem, PREALLOC_SIZE);

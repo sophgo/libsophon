@@ -529,6 +529,12 @@ bool Bmruntime::launch_tpu_subnet(net_ctx_t* net_ctx, net_stage_t* stage, const 
   net_info.do_allreduce = net_ctx->do_allreduce;
   net_info.addr_mode = net_ctx->addr_mode;
   net_info.neuron_start_addr.assign(stage->ctx_offset.begin(), stage->ctx_offset.end());
+  // 核心绑定：只传一个槽的大小，固件会自己加上 槽号*size。
+  net_info.neuron_size.assign(stage->neuron_size.begin(), stage->neuron_size.end());
+  // 多子网 stage 在 launch 时按 host 线程租一块 neuron，且一次推理的所有
+  // subnet 必须共用同一个基址，因此包保持 legacy 的 8 word 尾部
+  //（固件里不做按核的槽偏移）。
+  net_info.core_fixed_neuron = false;
   if (backend_->support_dynamic_loading()) {
     net_info.kernel_func_ids = net_ctx->kernel_module_->get_multi_fullnet_func_id(core_list);
   }
@@ -566,7 +572,7 @@ bool Bmruntime::launch_tpu_subnet(net_ctx_t* net_ctx, net_stage_t* stage, const 
     }
     if (m_profile->is_enabled()) {
       for(size_t core_idx = 0; core_idx<core_list.size(); core_idx++){
-        auto cmd_num = m_profile->record_subnet_cmd_info(core_idx,
+        auto cmd_num = m_profile->record_subnet_cmd_info(core_list[core_idx],
             stage->core_commands[core_idx].gdma_mem.addr, subnet->tpu_info.core_commands[core_idx].gdma_offset,
             stage->core_commands[core_idx].bdc_mem.addr, subnet->tpu_info.core_commands[core_idx].bdc_offset,
             subnet->tpu_info.core_commands[core_idx].gdma_id.size());
@@ -1010,11 +1016,16 @@ bool Bmruntime::launch_multi_subnet(
 
             m_profile->set_extra_data(subnet->tpu_info.is_dynamic);
             if (m_flags & BM_RUNTIME_YIELD_TO_KERNEL_TASK) {
+#ifdef BMRT_NO_TPU_KERNEL_WAIT_DONE
+                BMRT_LOG(WARNING, "BM_RUNTIME_YIELD_TO_KERNEL_TASK is not supported by "
+                                  "this bmlib version, ignored");
+#else
                 bm_status_t yield_st = bm_tpu_kernel_task_wait_done(m_handles[devid]);
                 if (BM_SUCCESS != yield_st) {
                     BMRT_LOG(WRONG, "bm_tpu_kernel_task_wait_done failed, subnet_id:%d, status:%d",
                              subnet->id, yield_st);
                 }
+#endif
             }
             if (subnet->tpu_info.is_dynamic) {
                 ret = launch_tpu_ir_subnet(net_ctx, stage, subnet,

@@ -106,6 +106,35 @@ scp build/*bmrt* soc_device:work_dir
 # 此外build_thirdparty目录中还有libbmlib.so等依赖库，也可以取用
 ```
 
+## 用 tpu-mlir 补全 kernel_module 的算子（LLM 场景）
+
+TPU1686 直接编出的固件**算子不全**。缺的那部分源码不在 TPU1686，而在
+tpu-mlir 的 `lib/PplBackend/src/*.pl`（PPL 语言），必须由 tpu-mlir 编译并链接进去。
+
+### 构建流程
+
+```shell
+# ① TPU1686 编出基础固件（415/416 算子）
+cd TPU1686
+source scripts/envsetup.sh ${CHIP_ARCH}
+rebuild_firmware
+# → build/firmware_core/libfirmware_core.a
+
+# ② 交给 tpu-mlir（★ 文件名必须匹配芯片，否则不会被链接）
+cp build/firmware_core/libfirmware_core.a \
+   tpu-mlir/third_party/nntoolchain/lib/libcv84x6_kernel_module.a
+# ★ 改这个 .a 即触发固件重建（tpu-mlir/install/share/ppl/.version 记录它的 md5）
+
+# ③ tpu-mlir 补算子 + 链接
+cd tpu-mlir
+source envsetup.sh
+./build.sh                       # 或只重建 PPL 部分
+# → install/lib/libcv84x6_kernel_module.so（448/449 算子）
+
+# ④ 在设备上试（不必替换板端固件）
+export BMRUNTIME_USING_FIRMWARE=/path/to/libcv84x6_kernel_module.so
+```
+
 ## 设备上测试
 在目标机器上, 可以不用更换libsophon, 采用如下方式
 ```

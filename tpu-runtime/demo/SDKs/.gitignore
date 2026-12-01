@@ -1,0 +1,4 @@
+# Generated SDK release trees are produced by scripts/build_kernel_sdk.sh.
+# Do not commit binaries/libraries/samples/modules from this directory.
+*
+!.gitignore

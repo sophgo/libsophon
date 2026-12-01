@@ -7,6 +7,7 @@
 #include <windows.h>
 #endif
 #include <numeric>
+#include <stdlib.h>
 #include <string>
 #include <map>
 #include <sstream>
@@ -34,6 +35,20 @@
 // typedef tpu_kernel_function_t (*tpu_kernel_get_func_t)(bm_handle_t handle, tpu_kernel_module_t module, const char *function);
 
 namespace bmruntime {
+
+// cv84x6（CV84X6 后端）默认启用 core-fixed neuron（每个物理核固定一份 neuron
+// 槽），不再需要环境变量；其他芯片保持原行为（仅 BMRT_CORE_FIXED_NEURON 设置
+// 时启用）。显式设置 BMRT_CORE_FIXED_NEURON=0/off/false 可关闭，用于 legacy
+// 对照测试。
+static bool use_core_fixed_neuron(const std::string &backend_name) {
+  const char *env = getenv("BMRT_CORE_FIXED_NEURON");
+  if (env != nullptr) {
+    const std::string v(env);
+    if (v == "0" || v == "off" || v == "false") return false;
+    return true;
+  }
+  return backend_name == "CV84X6";
+}
 
 // Host-view base address of the whole-file buffer passed in by the calling
 // application ("app") under load_bmodel_in_device (model bytes already in
@@ -211,6 +226,13 @@ void Bmruntime::cmd_convert_and_load(
   memory->Init(descriptor, m_handles[devid], pmem, p_cmd_buf,
                m_flags & BM_RUNTIME_CHECK_MEM,
                direct_device);
+  // direct_device (SOC_CMDBUF_MEM or in_device) mmapped pmem into p_cmd_buf and
+  // flushed it inside BmMemory::Init (is_soc_save_mem_mode=true). The host view
+  // is no longer needed after Init, so unmap it here; otherwise the /dev/bm-tpu0
+  // mapping leaks on every load (bmrt_create/load/destroy loops accumulate VMA).
+  if (direct_device) {
+    bm_mem_unmap_device_mem(m_handles[devid], p_cmd_buf, cmd_word_num * 4);
+  }
   if (support_bd_share) {
     m_bdc_mem_map.insert(std::make_pair(bdc_start, pmem));
   }
@@ -856,6 +878,38 @@ bool Bmruntime::fill_net_ctx(
     model_neuron_mem = compute_context->Mem();
   }
 
+  // fix(MLIR-977): On BM1684X a multi-stage net shares ONE ComputeMemory block
+  // (keyed by net_name). The per-stage loop below grows it on demand via
+  // DevMem::Resize (free+malloc), which RELOCATES the block after stage0's coeff
+  // was already placed right behind stage0's neuron. The relocated neuron then
+  // collides with the coeff region (launch sees neuron_addr == coeff_addr) ->
+  // TPU neuron/coeff overlap -> hang on the very first inference (model-17,
+  // 3-stage batch 1/4/8). Pre-create the shared block at the max neuron size
+  // across all stages so the per-stage allocations below find it already large
+  // enough and never Resize. Chip-filtered to BM1684X; every other chip keeps
+  // the original behavior. SHARE_DYNMEM already pre-allocs (above); PRE_ALLOC
+  // defers allocation to launch, so both are excluded.
+  if (backend_->name() == "BM1684X" && params->size() > 1 &&
+      !(m_flags & (BM_RUNTIME_SHARE_DYNMEM | BM_RUNTIME_NEURON_MEM_IN_PRE_ALLOC))) {
+    u64 max_neuron_size = 0;
+    for (u32 si = 0; si < params->size(); si++) {
+      auto s = params->Get(si);
+      auto fs = s->ctx_sizes();
+      if (fs) {
+        for (auto it = fs->begin(); it != fs->end(); ++it) {
+          if (*it > max_neuron_size) max_neuron_size = *it;
+        }
+      } else if (s->ctx_size() > max_neuron_size) {
+        max_neuron_size = s->ctx_size();
+      }
+    }
+    if (max_neuron_size > 0) {
+      auto mem = MemoryManager::Instance(m_handles[net_ctx->device_id])->computeMemory();
+      auto name = net_ctx->net_name + "_" + std::to_string((uint64_t)this);
+      mem->Create(name, max_neuron_size, 1, true);
+    }
+  }
+
   // alloc ctx memory
   bool multi_subnet = false;
   for (u32 stage_idx = 0; stage_idx < params->size(); stage_idx++) {
@@ -880,13 +934,69 @@ bool Bmruntime::fill_net_ctx(
     for (int i = 0; i < stages[stage_idx].core_num; i++) {
       core_mask |= (1 << i);
     }
-    if (m_flags & BM_RUNTIME_SHARE_DYNMEM) {
+    // 核心绑定 neuron：一次性分配 core_num 个槽的连续内存。固件自己按物理核
+    // 选槽（base + CORE_ID * slot_size），所以 launch 包不带每核地址，也不涉及
+    // core_mask 这个 key。
+    const bool core_fixed = use_core_fixed_neuron(backend_->name());
+    if (core_fixed && stages[stage_idx].subnet_num > 1) {
+      // 多子网 stage：一次推理的所有 subnet 都通过 neuron 交换中间 tensor，
+      // 编译期把它们排在一整块连续区域里。固件会把一次推理的多个 subnet
+      // 派发到不同物理核上（mbox 轮转），所以“每核一个槽”的方案不可行 ——
+      // neuron 必须跟着 host 推理线程走。这里把分配推迟到 launch 时，
+      // 由 per-thread 租约完成（租约 = 每个 host 线程 launch 时向 runtime
+      // 借一块 neuron，供本次推理的所有 subnet 共用，下次 launch 复用；
+      // 见 Bmruntime::acquire_neuron_lease）；api 包保持 legacy 的 8 word
+      // 尾部，固件就直接用我们传入的基址。
+      u64 need = 0, sum = 0;
+      for (u64 v : stages[stage_idx].neuron_size) {
+        if (v > need) need = v;
+        sum += v;
+      }
+      if (need == 0) need = model_neuron_size;
+      // 一个 stage 可能描述多个 per-group 块；一块租约要按 ctx_borders
+      // 把它们首尾相接全部放下。
+      u64 lease_size = ALIGN(std::max(need, sum), (u64)4096);
+      stages[stage_idx].neuron_lease_size = lease_size;
+      stages[stage_idx].neuron_size = {lease_size};
+      stages[stage_idx].neuron_lease = true;
+      stages[stage_idx].neuron_mem.clear();
+    } else if (core_fixed) {
+      u64 total = 0;
+      for (u64 v : stages[stage_idx].neuron_size) total += v;
+      u64 slot = std::max(model_neuron_size, total);
+      slot = ALIGN(slot, (u64)4096);
+      u64 total_size = slot * (u64)backend_->core_num();
+      auto dev_id_cf = net_ctx->device_id;
+      auto mem_cf = MemoryManager::Instance(m_handles[dev_id_cf])->computeMemory();
+      auto name_cf = net_ctx->net_name + "_" + std::to_string((uint64_t)this);
+      bool reused_cf = !backend_->instruct_converted();
+      auto ctx_cf = mem_cf->Create(name_cf, total_size, 1, reused_cf);
+      stages[stage_idx].neuron_mem = {ctx_cf->Mem()};
+      stages[stage_idx].neuron_size = {slot};
+      stages[stage_idx].neuron_slot_size = slot;
+    } else if (m_flags & BM_RUNTIME_SHARE_DYNMEM) {
       stages[stage_idx].neuron_mem = {model_neuron_mem};
       stages[stage_idx].neuron_size = {model_neuron_size};
+    } else if (backend_->name() == "BM1688") {
+#ifdef BMRT_A2_RELEASE_HK_v18_1027_BRANCH
+      // Hikvision a2_release_hk_v18_1027 branch: bit7 (LOAD_BMODEL) decides
+      // load-stage alloc; bit5 (PRE_ALLOC) is ignored here but kept for old
+      // binaries. bit7=1 -> alloc now, bit7=0 -> defer to pre_alloc/launch.
+      if (m_flags & BM_RUNTIME_NEURON_MEM_IN_LOAD_BMODEL) {
+        malloc_net_memory(net_ctx, &stages[stage_idx], core_mask);
+      }
+#else
+      // Other branches (BM1688 but not a2_release_hk_v18_1027): keep the
+      // original bit5 (PRE_ALLOC) behavior.
+      if (!(m_flags & BM_RUNTIME_NEURON_MEM_IN_PRE_ALLOC)) {
+        malloc_net_memory(net_ctx, &stages[stage_idx], core_mask);
+      }
+#endif
     } else if (m_flags & BM_RUNTIME_NEURON_MEM_IN_PRE_ALLOC) {
       // delayed alloc: skip neuron_mem DDR allocation in load stage
       // neuron_mem stays empty, will be allocated in pre_alloc or launch
     } else {
+      // BM1684X and other chips: unchanged legacy behavior (load-stage alloc).
       malloc_net_memory(net_ctx, &stages[stage_idx], core_mask);
     }
 

@@ -98,6 +98,20 @@ public:
 
   void RegisterCustomer(uint64_t addr, uint64_t size, const std::string &name);
 
+  // Read-only lookup of the current device base address of the block bound to
+  // (net_name, core_mask). Returns 0 if absent. Does not allocate or resize.
+  // Used to late-resolve basic io addresses when a network's info is fetched:
+  // after a shared-block resize the block has moved, and this returns the
+  // up-to-date base so callers can recompute absolute io addresses.
+  uint64_t PeekAddr(const std::string &net_name, uint32_t core_mask) {
+    std::unique_lock<std::mutex> lock(m_mtx);
+    auto it = m_memory.find(core_mask);
+    if (it == m_memory.end()) return 0;
+    auto jt = it->second.find(net_name);
+    if (jt == it->second.end()) return 0;
+    return jt->second->Addr();
+  }
+
 private:
   bm_handle_t m_handle;
   std::mutex m_mtx;

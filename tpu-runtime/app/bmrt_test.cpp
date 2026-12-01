@@ -66,6 +66,7 @@ vector<bm_shape_t> shapes;
 vector<bm_shape_t> output_shapes;
 vector<int> devices;
 std::vector<std::vector<int32_t>> core_lists;
+bool default_core_list = false;
 
 typedef struct {
   FILE *f_input_ref;
@@ -830,8 +831,10 @@ void bmrt_launch_tensor_thread_func(
   bool user_stmode, const int *core_list,
   int core_num, int net_idx, int stage_idx,
   int chipid, bmrt_time_t &launch_time, bm_profile_t &start, bm_profile_t &end,
-  bool using_thread, uint64_t thread_idx) {
-  if (chipid != 0x1682) {
+  bool fresh_thread, bool using_thread, uint64_t thread_idx) {
+  // the driver keeps per-thread profile state that only exists after the
+  // thread's first api, so a fresh thread starts from the zeroed start
+  if (chipid != 0x1682 && !fresh_thread) {
     bm_get_profile(handle, &start);
   }
   bool ret;
@@ -1201,7 +1204,7 @@ void bmrt_test()
                                                 output_tensors[n * core_lists.size() + group_idx].data(), net_info->output_num, true, false,
                                                 core_list.data(), core_list.size(), net_idx, stage_idx,
                                                 chipid, std::ref(launch_times[group_idx]), std::ref(starts[group_idx]), std::ref(ends[group_idx]),
-                                                memory_prealloc, core_list[group_idx]));
+                                                true, memory_prealloc, core_list[group_idx]));
             }
             for (auto& thread: threads) {
               thread.join();
@@ -1212,7 +1215,7 @@ void bmrt_test()
               bmrt_launch_tensor_thread_func(bm_handle, p_bmrt, net_info->name, input_tensors.data(), net_info->input_num,
                                             output_tensors[n * core_lists.size() + group_idx].data(), net_info->output_num, true, false,
                                             core_list.data(), core_list.size(), net_idx, stage_idx,
-                                            chipid, launch_times[group_idx], starts[group_idx], ends[group_idx], memory_prealloc, core_list[group_idx]);
+                                            chipid, launch_times[group_idx], starts[group_idx], ends[group_idx], false, memory_prealloc, core_list[group_idx]);
             }
           }
 
@@ -1943,6 +1946,7 @@ static void deal_with_options(int argc, char **argv)
   #endif
   if (core_lists.empty()) {
     core_lists = {{0}};
+    default_core_list = true;
   }
 }
 

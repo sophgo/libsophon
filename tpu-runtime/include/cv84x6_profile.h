@@ -68,7 +68,7 @@ private:
     std::string get_file_name(int core_id, bool global);
     void write_global_file();
     void write_pmu_block(FILE* fp, int block_type, const buffer_pair_t& buf, size_t elt_size);
-    void write_des_block(FILE* fp, net_ctx_t* net_ctx, int block_type, int core_idx);
+    void write_des_block(FILE* fp, net_ctx_t* net_ctx, int block_type, int core_id);
     // Broadcast sg_api_get_profile_data once per pagination step; the firmware
     // self-indexes by CORE_ID (each core writes to output + CORE_ID*slice_size).
     // Returns one data vector per physical core for the given data_category

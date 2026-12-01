@@ -228,7 +228,7 @@ void BMProfileDevice::write_global_file()
     fclose(fp);
 }
 
-void BMProfileDevice::write_pmu_block(FILE* fp, int block_type, const buffer_pair_t& buf, size_t elt_size)
+static size_t pmu_record_num(const buffer_pair_t& buf, size_t elt_size)
 {
     size_t max_len = buf.size / elt_size;
     size_t valid_len = 0;
@@ -236,6 +236,13 @@ void BMProfileDevice::write_pmu_block(FILE* fp, int block_type, const buffer_pai
         if (allZero((const unsigned char*)buf.ptr + valid_len * elt_size, elt_size)) break;
         valid_len++;
     }
+    return valid_len;
+}
+
+void BMProfileDevice::write_pmu_block(FILE* fp, int block_type, const buffer_pair_t& buf, size_t elt_size)
+{
+    size_t max_len = buf.size / elt_size;
+    size_t valid_len = pmu_record_num(buf, elt_size);
     if (valid_len) {
         size_t bytes = valid_len * elt_size;
         fwrite(&block_type, sizeof(block_type), 1, fp);
@@ -249,24 +256,24 @@ void BMProfileDevice::write_pmu_block(FILE* fp, int block_type, const buffer_pai
     }
 }
 
-void BMProfileDevice::write_des_block(FILE* fp, net_ctx_t* net_ctx, int block_type, int core_idx)
+void BMProfileDevice::write_des_block(FILE* fp, net_ctx_t* net_ctx, int block_type, int core_id)
 {
     // The instruction descriptor (BLOCK_DES_BDC/BLOCK_DES_GDMA) is the raw
     // command binary uploaded to device, cached at load time by
     // BMProfile::record_cmd_data and keyed by device address.
-    const profile_cmd_info_t* cmd_info = profile->get_cmd_info(core_idx);
+    const profile_cmd_info_t* cmd_info = profile->get_cmd_info(core_id);
     if (!cmd_info) {
-        BMRT_LOG(INFO, "[prof] des block=%d skipped: no cmd_info for core %d", block_type, core_idx);
+        BMRT_LOG(INFO, "[prof] des block=%d skipped: no cmd_info for core %d", block_type, core_id);
         return;
     }
     int engine = (block_type == BLOCK_DES_BDC) ? (int)ENGINE_BD : (int)ENGINE_GDMA;
     u64 lookup_addr = (block_type == BLOCK_DES_BDC) ? cmd_info->bdc_base_addr : cmd_info->gdma_base_addr;
     BMRT_LOG(INFO, "[prof] des block=%d core=%d lookup addr=0x%llx engine=%d",
-             block_type, core_idx, (unsigned long long)lookup_addr, engine);
-    const std::vector<char>* data = profile->get_cmd_data(lookup_addr, core_idx, engine);
+             block_type, core_id, (unsigned long long)lookup_addr, engine);
+    const std::vector<char>* data = profile->get_cmd_data(lookup_addr, engine);
     if (!data || data->empty()) {
         BMRT_LOG(INFO, "[prof] des block=%d skipped: cmd_data miss (addr=0x%llx,core=%d,eng=%d)",
-                 block_type, (unsigned long long)lookup_addr, core_idx, engine);
+                 block_type, (unsigned long long)lookup_addr, core_id, engine);
         return;
     }
     fwrite(&block_type, sizeof(block_type), 1, fp);
@@ -386,9 +393,43 @@ bool BMProfileDevice::end(net_ctx_t* net_ctx)
         }
     }
 
-    // (c) Dump PMU for all physical cores; DES/MCU only for cores the bmodel
-    // actually ran on (cmd_infos/cmd_data_map are indexed by core_list position
-    // idx, not physical core number).  DYN data is indexed by physical core.
+    // (c) Dump PMU for all physical cores.  The 84x6 launch carries no core id
+    // (TSH picks the cores), so core_list entries are labels only: pair the
+    // k-th sorted label with the k-th core that actually produced PMU data.
+    // Idle cores still log one stray TIU record, so require more than that.
+    std::vector<bool> has_pmu(phys_cores, false);
+    for (size_t core = 0; core < phys_cores; core++) {
+        if (enable_bdc) {
+            bm_status_t r = bm_memcpy_d2s(handle, buffers[core].tiu.ptr, buffers[core].tiu.mem);
+            if (r != BM_SUCCESS) {
+                BMRT_LOG(FATAL, "copy tiu pmu from device failed, ret = %d\n", r);
+            }
+            if (pmu_record_num(buffers[core].tiu, sizeof(tiu_pmu_item_t)) > 1) has_pmu[core] = true;
+        }
+        if (enable_gdma) {
+            bm_status_t r = bm_memcpy_d2s(handle, buffers[core].gdma.ptr, buffers[core].gdma.mem);
+            if (r != BM_SUCCESS) {
+                BMRT_LOG(FATAL, "copy gdma pmu from device failed, ret = %d\n", r);
+            }
+            if (pmu_record_num(buffers[core].gdma, sizeof(gdma_pmu_item_t)) > 0) has_pmu[core] = true;
+        }
+    }
+    std::vector<int> labels(core_list.begin(), core_list.end());
+    std::sort(labels.begin(), labels.end());
+    std::vector<int> active;
+    for (size_t core = 0; core < phys_cores; core++) {
+        if (has_pmu[core]) active.push_back((int)core);
+    }
+    std::vector<int> des_label(phys_cores, -1);
+    if (active.size() == labels.size()) {
+        for (size_t k = 0; k < labels.size(); k++) des_label[active[k]] = labels[k];
+    } else {
+        BMRT_LOG(WRONG, "[prof] %zu cores have PMU data but core_list has %zu entries, "
+                 "DES blocks follow core_list labels", active.size(), labels.size());
+        for (auto label : labels) {
+            if (label >= 0 && label < (int)phys_cores) des_label[label] = label;
+        }
+    }
     for (int core = 0; core < (int)phys_cores; core++) {
         FILE* fp = fopen(get_file_name(core, false).c_str(), "wb");
         if (!fp) {
@@ -396,25 +437,15 @@ bool BMProfileDevice::end(net_ctx_t* net_ctx)
             continue;
         }
         if (enable_bdc) {
-            bm_status_t r = bm_memcpy_d2s(handle, buffers[core].tiu.ptr, buffers[core].tiu.mem);
-            if (r != BM_SUCCESS) {
-                BMRT_LOG(FATAL, "copy tiu pmu from device failed, ret = %d\n", r);
-            }
             write_pmu_block(fp, BLOCK_MONITOR_BDC, buffers[core].tiu, sizeof(tiu_pmu_item_t));
         }
         if (enable_gdma) {
-            bm_status_t r = bm_memcpy_d2s(handle, buffers[core].gdma.ptr, buffers[core].gdma.mem);
-            if (r != BM_SUCCESS) {
-                BMRT_LOG(FATAL, "copy gdma pmu from device failed, ret = %d\n", r);
-            }
             write_pmu_block(fp, BLOCK_MONITOR_GDMA, buffers[core].gdma, sizeof(gdma_pmu_item_t));
         }
-        // DES/MCU blocks: only for cores in core_list, indexed by position.
-        auto it = std::find(core_list.begin(), core_list.end(), core);
-        if (it != core_list.end()) {
-            int idx = (int)(it - core_list.begin());
-            write_des_block(fp, net_ctx, BLOCK_DES_BDC, idx);
-            write_des_block(fp, net_ctx, BLOCK_DES_GDMA, idx);
+        if (des_label[core] >= 0) {
+            BMRT_LOG(INFO, "[prof] core=%d takes DES of core_list label %d", core, des_label[core]);
+            write_des_block(fp, net_ctx, BLOCK_DES_BDC, des_label[core]);
+            write_des_block(fp, net_ctx, BLOCK_DES_GDMA, des_label[core]);
         }
         // DYN blocks: indexed by physical core number (firmware self-indexes
         // by CORE_ID).  Written for every physical core that has data, even

@@ -15,6 +15,42 @@ find_package(bmlib REQUIRED)
 find_package(bmodel REQUIRED)
 find_package(Threads REQUIRED)
 
+# --- optional-API guard ------------------------------------------------------
+# bm_tpu_kernel_task_wait_done() (bmlib) was added for mars3/cv84x6 and is not
+# used on the ubuntu22.04 / a2_release_hk_v18_1027 branches. These two branches
+# are prepared for the Hikvision Research Institute and must keep version
+# compatibility: even if libsophon later grows the API, a customer device may
+# still ship an older libbmlib without it, so presence detection is unreliable.
+# Guard purely on the enclosing libsophon branch name: on these branches the
+# call sites are compiled out via BMRT_NO_TPU_KERNEL_WAIT_DONE (conditional
+# compilation, not commented out).
+execute_process(
+    COMMAND git -C ${CMAKE_CURRENT_SOURCE_DIR}/.. rev-parse --abbrev-ref HEAD
+    OUTPUT_VARIABLE LIBSOPHON_BRANCH
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+    RESULT_VARIABLE LIBSOPHON_BRANCH_RC)
+
+message(STATUS "libsophon branch: ${LIBSOPHON_BRANCH}")
+
+if(LIBSOPHON_BRANCH_RC EQUAL 0 AND
+   (LIBSOPHON_BRANCH STREQUAL "ubuntu22.04" OR
+    LIBSOPHON_BRANCH STREQUAL "a2_release_hk_v18_1027"))
+    add_definitions(-DBMRT_NO_TPU_KERNEL_WAIT_DONE=1)
+    message(STATUS "bm_tpu_kernel_task_wait_done: disabled (Hikvision branch: ${LIBSOPHON_BRANCH}, version compatibility)")
+else()
+    message(STATUS "bm_tpu_kernel_task_wait_done: enabled")
+endif()
+
+# a2_release_hk_v18_1027 branch (Hikvision Research Institute BM1688) switches
+# the load_bmodel neuron-alloc decision from bit5 (PRE_ALLOC) to bit7
+# (LOAD_BMODEL). Guarded by BMRT_A2_RELEASE_HK_v18_1027_BRANCH so every other
+# branch keeps the original bit5-driven behavior.
+if(LIBSOPHON_BRANCH_RC EQUAL 0 AND LIBSOPHON_BRANCH STREQUAL "a2_release_hk_v18_1027")
+    add_definitions(-DBMRT_A2_RELEASE_HK_v18_1027_BRANCH=1)
+    message(STATUS "neuron-alloc: a2_release_hk_v18_1027 branch mode (bit7 LOAD_BMODEL)")
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 file(GLOB srcs CONFIGURE_DEPENDS
           src/*.cpp
@@ -123,6 +159,10 @@ target_link_libraries(bmrt_test  bmrt_static -lrt)
 target_compile_definitions(bmrt_test PRIVATE
     VER="${revision}")
 
+# two independent contexts (two bm_handle_t) on the same device, run concurrently
+add_executable(dual_ctx app/dual_ctx.cpp)
+target_link_libraries(dual_ctx bmrt -lrt)
+
 set(runner_srcs
     app/model_runner/cnpy.cpp
     app/model_runner/model_runner.cpp)
@@ -148,7 +188,7 @@ endif()
 target_compile_definitions(model_runner PRIVATE
     VER="${revision}")
 set_target_properties(bmrt_static PROPERTIES OUTPUT_NAME bmrt)
-install(TARGETS bmrt bmrt_test bmrt_static model_runner
+install(TARGETS bmrt bmrt_test bmrt_static model_runner dual_ctx
     LIBRARY DESTINATION lib
     COMPONENT libsophon
     RUNTIME DESTINATION bin

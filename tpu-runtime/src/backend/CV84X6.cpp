@@ -28,6 +28,11 @@ void Launcher_CV84X6::fill_api_info(const tpu_net_info_t &net_info,
                    "only support one neuron addr");
   const std::vector<tpu_tensor_info_t> &input_info = net_info.input_info;
   const std::vector<tpu_tensor_info_t> &output_info = net_info.output_info;
+  // A/B 开关：只有走核心绑定路径的包才会多写一个 neuron_size word，因此同一份
+  // libbmrt.so 与板上的原厂固件（legacy 布局）也能兼容。
+  // 这里按每次 launch 决定：单子网 stage 走核心绑定；多子网 stage 每个 host
+  // 线程租一块 neuron，必须保持 legacy 布局。
+  const bool core_fixed = net_info.core_fixed_neuron;
   api_info.api_data.resize(net_info.core_commands.size());
 
   // Check kernel_func_ids for dynamic loading support
@@ -49,7 +54,7 @@ void Launcher_CV84X6::fill_api_info(const tpu_net_info_t &net_info,
         sizeof(u64) * 2 +                                        // bdc_cmd_addr + gdma_cmd_addr
         sizeof(int) +                                            // cmd_group_nums (cmd_info.size())
         (sizeof(int) * 2 + sizeof(u32) * 2) * cmd_info.size() +  // (bdc_cmd_num+gdma_cmd_num + bdc_cmd_byte_size + gdma_cmd_byte_size) * cmd_group_nums
-        4 * sizeof(u64) +                                        // coeff_start_addr + neuron_start_addr + io_start_addr + io_mem_offset
+        (core_fixed ? 5 : 4) * sizeof(u64) +                     // coeff + neuron [+ neuron_size] + io_start + io_mem_offset
         sizeof(u32) +                                            // cdma_port_num
         2 * 12;                                                  // 2 cdma descs, 12B each (packed sg_api_cmd_descriptor: u32 num @0 + u64 addr @4), MAX_CDMA_NUM=2
     // Use dynamic kernel function ID if available, otherwise fallback to static API ID
@@ -132,6 +137,12 @@ void Launcher_CV84X6::fill_api_info(const tpu_net_info_t &net_info,
     p_api = ((u64 *)p_api) + 1;
     *((u64 *)p_api) = net_info.neuron_start_addr[0];
     p_api = ((u64 *)p_api) + 1;
+    // 核心绑定：这里只传“一个槽”的大小；固件自己算
+    // base + 槽号 * neuron_size（槽号 = CORE_ID / 起始核），不需要每核地址数组。
+    if (core_fixed) {
+      *((u64 *)p_api) = net_info.neuron_size.empty() ? 0 : net_info.neuron_size[0];
+      p_api = ((u64 *)p_api) + 1;
+    }
     *(u64 *)p_api = net_info.io_start_addr;
     p_api = (u64 *)p_api + 1;
     *(u64 *)p_api = net_info.io_mem_offset;

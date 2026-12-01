@@ -1,5 +1,6 @@
 #include <sys/stat.h>
 #include <stdlib.h>
+#include <errno.h>
 #include "bmruntime.h"
 #include "bm1682_profile.h"
 #include "bm1684_profile.h"
@@ -36,8 +37,10 @@ int bm_mkdir(const char *dirname, bool must_new)
     if (stat(dname.c_str(), &st) == -1) {
         #ifdef __linux__
         int mkdir_status = mkdir(dname.c_str(), 0777);
-        BMRT_ASSERT_INFO(mkdir_status == 0, \
-            "Failed to create directory named %s",dname.c_str());
+        if (mkdir_status != 0 && errno != EEXIST) {
+            BMRT_ASSERT_INFO(false, \
+                "Failed to create directory named %s",dname.c_str());
+        }
         #else
         int mkdir_status = _mkdir(dname.c_str());
         BMRT_ASSERT_INFO(mkdir_status == 0, \
@@ -95,6 +98,8 @@ BMProfile::~BMProfile(){
 
 void BMProfile::deinit()
 {
+  std::lock_guard<std::mutex> guard(mutex);
+  if (active_nets > 0 && --active_nets > 0) return;
   if (is_enabled()) print_note();
   if (device) {
     device->deinit();
@@ -120,6 +125,7 @@ void BMProfile::record_alloc_device_mem(const mem_pair_t &mem, const std::string
 
 void BMProfile::record_free_device_mem(u64 mem_addr){
     if(!enabled) return;
+    std::lock_guard<std::mutex> guard(mem_mutex);
     auto addr = mem_addr;
     bool find = false;
     for(auto& mi: mem_info){
@@ -134,14 +140,16 @@ void BMProfile::record_free_device_mem(u64 mem_addr){
     }
 }
 
-profile_cmd_num_t *BMProfile::record_subnet_cmd_info(int core_idx, u64 gdma_addr, u64 gdma_offset, u64 bdc_addr, u64 bdc_offset, u32 group_num)
+profile_cmd_num_t *BMProfile::record_subnet_cmd_info(int core_id, u64 gdma_addr, u64 gdma_offset, u64 bdc_addr, u64 bdc_offset, u32 group_num)
 {
     if(!current_enabled) return nullptr;
     BMRT_LOG(INFO, "[prof] record_subnet_cmd_info core=%d gdma_addr=0x%llx bdc_addr=0x%llx group=%u",
-             core_idx, (unsigned long long)gdma_addr, (unsigned long long)bdc_addr, group_num);
-    BMRT_ASSERT_INFO(core_idx<(int)core_list.size(), "core_idx=%d, core_list.size()=%d", core_idx, (int)core_list.size());
-    BMRT_ASSERT(cmd_infos[core_idx] == nullptr);
-    auto& cmd_info = cmd_infos[core_idx];
+             core_id, (unsigned long long)gdma_addr, (unsigned long long)bdc_addr, group_num);
+    std::lock_guard<std::mutex> guard(mem_mutex);
+    BMRT_ASSERT_INFO(core_id>=0 && core_id<(int)cmd_infos.size(), "core_id=%d, cmd_infos.size()=%d", core_id, (int)cmd_infos.size());
+    auto& cmd_info = cmd_infos[core_id];
+    // a shared capture window can see the same core relaunch; keep the latest
+    delete[]((u8*)cmd_info);
 
     u8* info_buffer = new u8[sizeof(profile_cmd_info_t)+group_num*sizeof(profile_cmd_num_t)];
     cmd_info = (profile_cmd_info_t*)info_buffer;
@@ -166,6 +174,14 @@ void BMProfile::set_core_list(const vector<int>& core_list) {
     fclose(fp);
 }
 
+void BMProfile::merge_core_list(const vector<int>& core_list) {
+    vector<int> merged = this->core_list;
+    merged.insert(merged.end(), core_list.begin(), core_list.end());
+    sort(merged.begin(), merged.end());
+    merged.erase(unique(merged.begin(), merged.end()), merged.end());
+    this->core_list = merged;
+}
+
 void BMProfile::record_cmd_data(int core_idx, ENGINE_ID engine, const void *cmd_ptr, u32 cmd_len, u64 store_addr)
 {
     if(!enabled) return;
@@ -175,8 +191,9 @@ void BMProfile::record_cmd_data(int core_idx, ENGINE_ID engine, const void *cmd_
     // AKSV-style device profile (cv84x6) can emit BLOCK_DES_* blocks without
     // re-reading it from device.
     {
+        std::lock_guard<std::mutex> guard(mem_mutex);
         char key[128] = {0};
-        snprintf(key, sizeof(key), "%llx,%d,%d", (unsigned long long)store_addr, core_idx, (int)engine);
+        snprintf(key, sizeof(key), "%llx,%d", (unsigned long long)store_addr, (int)engine);
         auto& slot = cmd_data_map[key];
         auto p = reinterpret_cast<const char*>(cmd_ptr);
         slot.insert(slot.end(), p, p + cmd_len);
@@ -197,10 +214,11 @@ void BMProfile::record_cmd_data(int core_idx, ENGINE_ID engine, const void *cmd_
     fclose(fp);
 }
 
-const std::vector<char>* BMProfile::get_cmd_data(u64 addr, int core_idx, int engine)
+const std::vector<char>* BMProfile::get_cmd_data(u64 addr, int engine)
 {
     char key[128] = {0};
-    snprintf(key, sizeof(key), "%llx,%d,%d", (unsigned long long)addr, core_idx, engine);
+    snprintf(key, sizeof(key), "%llx,%d", (unsigned long long)addr, engine);
+    std::lock_guard<std::mutex> guard(mem_mutex);
     auto it = cmd_data_map.find(key);
     if (it == cmd_data_map.end()) {
         BMRT_LOG(INFO, "[prof] get_cmd_data MISS key=%s (map size=%zu)", key, cmd_data_map.size());
@@ -219,6 +237,7 @@ void BMProfile::record_cpu_mem(const void *ptr, u32 len, const std::string &desc
 void BMProfile::record_mem(PROFILE_MEM_TYPE_T mtype, u64 addr, u64 size, const std::string &desc)
 {
     if(!enabled) return;
+    std::lock_guard<std::mutex> guard(mem_mutex);
     profile_mem_info_t info;
     info.addr = addr;
     info.size = size;
@@ -250,6 +269,11 @@ std::string BMProfile::get_global_filename()
 void BMProfile::init(const string& net_name, const vector<u8>& data, const vector<u8>& stat, const std::vector<int>& core_list)
 {
     if (!is_enabled()) return;
+    std::lock_guard<std::mutex> guard(mutex);
+    if (active_nets++ > 0) {
+        merge_core_list(core_list);
+        return;
+    }
     string filename = get_global_filename();
     auto fp = fopen(filename.c_str(), "wb");
     int freq = 0;
@@ -257,7 +281,10 @@ void BMProfile::init(const string& net_name, const vector<u8>& data, const vecto
     fprintf(fp, "[bmprofile] arch=%s\n", p_bmrt->backend()->name().c_str());
     fprintf(fp, "[bmprofile] net_name=%s\n", net_name.c_str());
     fprintf(fp, "[bmprofile] tpu_freq=%d\n", freq);
-    cmd_infos.assign(core_list.size(), nullptr);
+    {
+        std::lock_guard<std::mutex> guard(mem_mutex);
+        cmd_infos.assign(p_bmrt->backend()->core_num(), nullptr);
+    }
 
     if(data.size()>0){
         fwrite(data.data(), data.size(), 1, fp);
@@ -382,6 +409,9 @@ bool BMProfile::need_profile(int iteration, int subnet_id, int subnet_mode)
 void BMProfile::begin_subnet(net_ctx_t* net_ctx, int iteration, int subnet_id, int subnet_mode)
 {
     std::lock_guard<std::mutex> guard(this->mutex);
+    // concurrent parallel launches share one capture window: only the first
+    // begin arms the device; the last end collects
+    if (active_subnets++ > 0) return;
     current_enabled = need_profile(iteration, subnet_id, subnet_mode);
     if(!current_enabled) return;
     summary.iteration = iteration;
@@ -399,11 +429,15 @@ void BMProfile::begin_subnet(net_ctx_t* net_ctx, int iteration, int subnet_id, i
 
 void BMProfile::set_extra_data(u64 data){
     if(!enabled || !current_enabled) return;
+    std::lock_guard<std::mutex> guard(this->mutex);
     summary.extra_data = data;
 }
 
 void BMProfile::end_subnet(net_ctx_t* net_ctx)
 {
+    std::lock_guard<std::mutex> guard(this->mutex);
+    if (active_subnets == 0) return;
+    if (--active_subnets > 0) return;
     if(!enabled || !current_enabled) return;
     summary.end_usec = get_usec();
     end_profile(net_ctx);
@@ -433,7 +467,10 @@ void BMProfile::end_profile(net_ctx_t* net_ctx)
         // cmd_infos, so they must survive until device->end() runs.  Skip the
         // legacy BLOCK_CMD (8) write+free, then release cmd_infos afterwards.
         if (device) device->end(net_ctx);
-        for (auto& ci : cmd_infos) { delete[]((u8*)ci); ci = nullptr; }
+        {
+            std::lock_guard<std::mutex> guard(mem_mutex);
+            for (auto& ci : cmd_infos) { delete[]((u8*)ci); ci = nullptr; }
+        }
     } else {
         save_cmd_profile();
         if(device) device->end(net_ctx);

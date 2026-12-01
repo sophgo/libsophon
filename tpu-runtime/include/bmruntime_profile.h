@@ -134,19 +134,21 @@ public:
     void record_cmd_data(int core, ENGINE_ID engine, const void* cmd_ptr, u32 cmd_len, u64 store_addr);
 
     void set_core_list(const vector<int>& core_list);
+    void merge_core_list(const vector<int>& core_list);
     const vector<int>& get_core_list() {
         return this->core_list;
     }
 
     // Accessors used by the AKSV-style device profile (cv84x6) to emit the
     // instruction-descriptor (BLOCK_DES_*) blocks. record_subnet_cmd_info keeps
-    // the per-core command base addresses; record_cmd_data caches the command
-    // binary keyed by (device addr, core, engine).
-    const profile_cmd_info_t* get_cmd_info(int core_idx) {
-        if (core_idx < 0 || core_idx >= (int)cmd_infos.size()) return nullptr;
-        return cmd_infos[core_idx];
+    // the command base addresses indexed by physical core id; record_cmd_data
+    // caches the command binary keyed by (device addr, engine).
+    const profile_cmd_info_t* get_cmd_info(int core_id) {
+        std::lock_guard<std::mutex> guard(mem_mutex);
+        if (core_id < 0 || core_id >= (int)cmd_infos.size()) return nullptr;
+        return cmd_infos[core_id];
     }
-    const std::vector<char>* get_cmd_data(u64 addr, int core_idx, int engine);
+    const std::vector<char>* get_cmd_data(u64 addr, int engine);
 
 private:
     profile_subnet_summary_t summary;
@@ -176,9 +178,15 @@ private:
 private:
     Bmruntime* p_bmrt = nullptr;
     std::vector<profile_cmd_info_t*> cmd_infos;
-    std::map<std::string, std::vector<char>> cmd_data_map; // key: addr,core,engine -> cmd binary
+    std::map<std::string, std::vector<char>> cmd_data_map; // key: addr,engine -> cmd binary
     int devid = -1;
     bool enabled = false;
+
+    // guarded by mutex: concurrent launches collapse into one capture window
+    int active_nets = 0;
+    int active_subnets = 0;
+    // guards mem_info/cmd_data_map/cmd_infos; lock order: mutex -> mem_mutex
+    std::mutex mem_mutex;
 
     set<int> enabled_subnet_ids;
     set<int> enabled_iterations;
