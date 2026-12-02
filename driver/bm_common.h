@@ -3,9 +3,11 @@
 #include <linux/cdev.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/platform_device.h>
+#include <linux/workqueue.h>
 
 #include "bm_gmem.h"
 #include "bm_uapi.h"
@@ -161,6 +163,12 @@ struct chip_info {
 	struct clk *intc_clk;
 	struct clk *tpu_sys_clk;
 	struct clk *timer_clk;
+
+	bool clk_requested;	/* clk wanted on (a user has the device open) */
+	bool clk_on;		/* clk actually enabled */
+	bool clk_pm_held;	/* tpu/tpu_sys kept on across STR by PM */
+	struct delayed_work clk_pm_work;
+	struct mutex clk_lock;
 
 	int (*bmdrv_setup_bar_dev_layout)(struct bm_device_info *bmdi, BAR_LAYOUT_TYPE type);
 	u32 (*bmdrv_pending_msgirq_cnt)(struct bm_device_info *bmdi);

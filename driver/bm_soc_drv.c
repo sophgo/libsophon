@@ -130,27 +130,40 @@ static void bmdrv_platform_deinit(struct bm_device_info *bmdi, struct platform_d
 	cinfo->device->coherent_dma_mask = 0;
 }
 
-static int bmdrv_hardware_init(struct bm_device_info *bmdi)
+static void bmdrv_tpu_reset(struct bm_device_info *bmdi)
 {
 	//enable tiu and gdma
 	writel(0xff, bmdi->cinfo.bar_info.bar_vaddr[MMAP_SYS]);
-	//enable tpu
+	//enable tpu (the engine enable bit is lost across STR)
 	writel(readl(bmdi->cinfo.bar_info.bar_vaddr[MMAP_REG] + 0x100) | 0x1,
 							bmdi->cinfo.bar_info.bar_vaddr[MMAP_REG] + 0x100);
+}
 
+/* Called when the first user opens the device: clk on + TPU enable bits. */
+void bmdrv_tpu_hw_enter(struct bm_device_info *bmdi)
+{
+	SGTPUV8_modules_clk_request(bmdi, true);
+	bmdrv_tpu_reset(bmdi);
+}
+
+/* Called when the last user closes the device: gate the clk again. */
+void bmdrv_tpu_hw_exit(struct bm_device_info *bmdi)
+{
+	SGTPUV8_modules_clk_request(bmdi, false);
+}
+
+static int bmdrv_hardware_init(struct bm_device_info *bmdi)
+{
 	SGTPUV8_modules_clk_init(bmdi);
-	SGTPUV8_modules_clk_enable(bmdi);
-	// printk("open clk read addr for tpu_sys:%hX\n", readl(bmdi->cinfo.bar_info.bar_vaddr[MMAP_SYS]));
-	// printk("open clk read addr for tpu:%hX\n", readl(bmdi->cinfo.bar_info.bar_vaddr[MMAP_REG] + 0x100 + 0x100));
-	// printk("open clk read addr for gdma:%hX\n", readl(bmdi->cinfo.bar_info.bar_vaddr[MMAP_GDMA] + 0x1000 + 0x4));
-	// SGTPUV8_modules_reset_init(bmdi);
-	// SGTPUV8_modules_reset(bmdi);
+	SGTPUV8_modules_clk_request(bmdi, true);
+	bmdrv_tpu_reset(bmdi);
+	SGTPUV8_modules_clk_request(bmdi, false);
 	return 0;
 }
 
 static void bmdrv_hardware_deinit(struct bm_device_info *bmdi)
 {
-	SGTPUV8_modules_clk_disable(bmdi);
+	SGTPUV8_modules_clk_request(bmdi, false);
 	SGTPUV8_modules_clk_deinit(bmdi);
 }
 
@@ -219,6 +232,10 @@ static int bmdrv_probe(struct platform_device *pdev)
 		goto err_hardware_init;
 	}
 	
+	rc = SGTPUV8_modules_reset_init(bmdi);
+	if (rc)
+		dev_warn(cinfo->device, "tpu reset controls unavailable: %d\n", rc);
+
 	rc = bmdrv_hardware_init(bmdi);
 	if (rc) {
 		dev_err(cinfo->device, "device hardware init fail %d\n", rc);
@@ -288,13 +305,25 @@ MODULE_DEVICE_TABLE(of, bmdrv_match_table);
 
 static int bmdrv_tpu_suspend(struct device *dev)
 {
+	struct bm_device_info *bmdi = dev_get_drvdata(dev);
+
+	SGTPUV8_modules_clk_pm_suspend(bmdi);
 	return 0;
 }
 
 static int bmdrv_tpu_resume(struct device *dev)
 {
 	struct bm_device_info *bmdi = dev_get_drvdata(dev);
-	bmdrv_hardware_init(bmdi);
+
+	SGTPUV8_modules_clk_pm_resume(bmdi);
+	/*
+	 * The TPU domain may be powered down during STR: re-apply the engine
+	 * enable bits when a user holds the device across suspend, so register
+	 * accesses do not hit a disabled engine. Session-level state (firmware
+	 * in SMEM/LMEM) is not restored here.
+	 */
+	if (bmdi->cinfo.clk_on)
+		bmdrv_tpu_reset(bmdi);
 	return 0;
 }
 

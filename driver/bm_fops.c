@@ -19,6 +19,7 @@ static int bmdev_open(struct inode *inode, struct file *file)
 	struct bm_device_info *bmdi;
 	pid_t open_pid;
 	struct bm_handle_info *h_info;
+	bool first_user;
 	int i;
 
 	PR_TRACE("bmdev_open\n");
@@ -29,7 +30,10 @@ static int bmdev_open(struct inode *inode, struct file *file)
 		return -ENODEV;
 
 	mutex_lock(&bmdi->gmem_info.gmem_mutex);
+	first_user = (bmdi->dev_refcount == 0);
 	bmdi->dev_refcount++;
+	if (first_user)
+		bmdrv_tpu_hw_enter(bmdi);
 	mutex_unlock(&bmdi->gmem_info.gmem_mutex);
 	open_pid = current->pid;
 
@@ -38,6 +42,8 @@ static int bmdev_open(struct inode *inode, struct file *file)
 	{
 		mutex_lock(&bmdi->gmem_info.gmem_mutex);
 		bmdi->dev_refcount--;
+		if (first_user)
+			bmdrv_tpu_hw_exit(bmdi);
 		mutex_unlock(&bmdi->gmem_info.gmem_mutex);
 		return -ENOMEM;
 	}
@@ -89,6 +95,7 @@ static int bmdev_close(struct inode *inode, struct file *file)
 {
 	struct bm_device_info *bmdi = file->private_data;
 	struct bm_handle_info *h_info, *h_node;
+	bool last_user;
 	int handle_num = 0;
 
 	if (bmdev_gmem_get_handle_info(bmdi, file, &h_info))
@@ -120,6 +127,9 @@ static int bmdev_close(struct inode *inode, struct file *file)
 	PR_TRACE("bmdev_close\n");
 	mutex_lock(&bmdi->gmem_info.gmem_mutex);
 	bmdi->dev_refcount--;
+	last_user = (bmdi->dev_refcount == 0);
+	if (last_user)
+		bmdrv_tpu_hw_exit(bmdi);
 	mutex_unlock(&bmdi->gmem_info.gmem_mutex);
 	return 0;
 }
