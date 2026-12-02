@@ -29,6 +29,7 @@ set(SRCS
   src/bmlib_profile.cpp
   src/linux/bmlib_ioctl.cpp
   src/bmlib_md5.cpp
+  src/tpuv7_c2c.cpp
   src/rbtree.c
 )
 
