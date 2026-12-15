@@ -889,7 +889,7 @@ static int ksend_api(struct bm_device_info *bmdi, struct file *file, unsigned ch
 			ret = bmdev_mbox_submit(bmdi, hwq_bind_idx, (u32)phy_offset,
 						block_num, group_num,
 						h_info->core_start, h_info->core_num,
-						&mbox_info);
+						thd_info->user_pid, &mbox_info);
 			if (ret) {
 				struct api_fifo_entry drop;
 
@@ -1423,7 +1423,8 @@ int bmdrv_send_api(struct bm_device_info *bmdi, struct file *file, unsigned long
 					ret = bmdev_mbox_submit(bmdi, hwq_bind_idx,
 								(u32)phy_offset, block_num,
 								group_num, h_info->core_start,
-								h_info->core_num, &mbox_info);
+								h_info->core_num,
+								thd_info->user_pid, &mbox_info);
 					if (ret) {
 						struct api_fifo_entry drop;
 

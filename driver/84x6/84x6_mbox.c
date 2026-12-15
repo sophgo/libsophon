@@ -221,23 +221,74 @@ static int mbox_fill_ahead(struct bm_device_info *bmdi, struct mbox_job *job,
 	return posted;
 }
 
+static int mbox_start_job(struct bm84x6_mbox_ctx *m,
+			  struct bm_device_info *bmdi,
+			  struct mbox_job *job, int hwq)
+{
+	int start = 0;
+	int ret;
+
+	if (job->started || job->finished)
+		return 0;
+	ret = mbox_claim(m, bmdi, job->win_lo, job->win_hi, job->ncores,
+			 &start);
+	if (ret)
+		return ret;
+	job->start = (u8)start;
+	job->started = 1;
+	job->posted = jiffies;
+	mbox_post_group(bmdi, job, hwq);
+	mbox_fill_ahead(bmdi, job, hwq);
+	mbox_kick_job(bmdi, job);
+	return 0;
+}
+
+static bool mbox_thread_blocked(struct bm84x6_mbox_ctx *m, int hwq,
+				const struct mbox_job *job)
+{
+	unsigned int idx = m->h[hwq];
+	unsigned int n;
+
+	for (n = 0; n < m->n[hwq]; n++) {
+		struct mbox_job *prev = &m->q[hwq][idx];
+
+		if (prev == job)
+			return false;
+		if (!prev->finished && prev->tid == job->tid)
+			return true;
+		idx = (idx + 1) % MBOX_Q;
+	}
+	return false;
+}
+
+static void mbox_pump_hwq(struct bm84x6_mbox_ctx *m,
+			  struct bm_device_info *bmdi, int hwq)
+{
+	unsigned int idx = m->h[hwq];
+	unsigned int n;
+
+	for (n = 0; n < m->n[hwq]; n++) {
+		struct mbox_job *job = &m->q[hwq][idx];
+
+		if (!job->finished) {
+			if (job->started) {
+				if (mbox_fill_ahead(bmdi, job, hwq))
+					mbox_kick_job(bmdi, job);
+			} else if (!mbox_thread_blocked(m, hwq, job)) {
+				mbox_start_job(m, bmdi, job, hwq);
+			}
+		}
+		idx = (idx + 1) % MBOX_Q;
+	}
+}
+
 static void mbox_queue_pending(struct bm84x6_mbox_ctx *m,
 			       struct bm_device_info *bmdi)
 {
 	int hwq;
 
-	for (hwq = 0; hwq < NUM_HWQS; hwq++) {
-		unsigned int idx = m->h[hwq];
-		unsigned int n;
-
-		for (n = 0; n < m->n[hwq]; n++) {
-			struct mbox_job *job = &m->q[hwq][idx];
-
-			if (!job->finished && mbox_fill_ahead(bmdi, job, hwq))
-				mbox_kick_job(bmdi, job);
-			idx = (idx + 1) % MBOX_Q;
-		}
-	}
+	for (hwq = 0; hwq < NUM_HWQS; hwq++)
+		mbox_pump_hwq(m, bmdi, hwq);
 }
 
 /* Best-effort: stamp the shared API header's result field so a job that
@@ -270,26 +321,24 @@ static void mbox_drain(struct bm_device_info *bmdi)
 		for (n = 0; n < m->n[hwq]; n++) {
 			struct mbox_job *job = &m->q[hwq][idx];
 
-			if (job->finished) {
-				/* already released */
-			} else if (job->group_idx >= job->group_num &&
-				   mbox_job_acked(bmdi, job)) {
-				m->fails = 0;
-				job->finished = 1;
-			} else if (timeout &&
-				   time_after(jiffies, job->posted + timeout)) {
-				pr_err("bm-sophon%d: mbox job timeout hwq %d offset 0x%x (ack %u/%u), failing it\n",
-				       bmdi->dev_index, hwq, job->phy_offset,
-				       job->seq[0], job->group_idx);
-				mbox_mark_failed(bmdi, job, -ETIMEDOUT);
-				job->finished = 1;
-				if (++m->fails >= MBOX_FAIL_THRESHOLD) {
-					degrade = true;
-					pr_err("bm-sophon%d: mailbox degraded after %u consecutive timeouts\n",
-					       bmdi->dev_index, m->fails);
+			if (!job->finished && job->started) {
+				if (job->group_idx >= job->group_num &&
+				    mbox_job_acked(bmdi, job)) {
+					m->fails = 0;
+					job->finished = 1;
+				} else if (timeout &&
+					   time_after(jiffies, job->posted + timeout)) {
+					pr_err("bm-sophon%d: mbox job timeout hwq %d offset 0x%x (ack %u/%u), failing it\n",
+					       bmdi->dev_index, hwq, job->phy_offset,
+					       job->seq[0], job->group_idx);
+					mbox_mark_failed(bmdi, job, -ETIMEDOUT);
+					job->finished = 1;
+					if (++m->fails >= MBOX_FAIL_THRESHOLD) {
+						degrade = true;
+						pr_err("bm-sophon%d: mailbox degraded after %u consecutive timeouts\n",
+						       bmdi->dev_index, m->fails);
+					}
 				}
-			} else if (mbox_fill_ahead(bmdi, job, hwq)) {
-				mbox_kick_job(bmdi, job);
 			}
 			idx = (idx + 1) % MBOX_Q;
 		}
@@ -299,6 +348,10 @@ static void mbox_drain(struct bm_device_info *bmdi)
 			unsigned int k = m->h[hwq];
 
 			for (n = 0; n < m->n[hwq]; n++) {
+				if (!m->q[hwq][k].finished &&
+				    !m->q[hwq][k].started)
+					mbox_mark_failed(bmdi, &m->q[hwq][k],
+							 -ETIMEDOUT);
 				m->q[hwq][k].finished = 1;
 				k = (k + 1) % MBOX_Q;
 			}
@@ -308,6 +361,8 @@ static void mbox_drain(struct bm_device_info *bmdi)
 			m->n[hwq]--;
 			ncomplete++;
 		}
+		if (!degrade)
+			mbox_pump_hwq(m, bmdi, hwq);
 		spin_unlock_irqrestore(&m->lock, flags);
 		while (ncomplete--)
 			bmdev_mbox_complete_hwq(bmdi, hwq);
@@ -324,6 +379,10 @@ static void mbox_drain(struct bm_device_info *bmdi)
 			spin_lock_irqsave(&m->lock, flags);
 			k = m->h[hwq];
 			for (i = 0; i < m->n[hwq]; i++) {
+				if (!m->q[hwq][k].finished &&
+				    !m->q[hwq][k].started)
+					mbox_mark_failed(bmdi, &m->q[hwq][k],
+							 -ETIMEDOUT);
 				m->q[hwq][k].finished = 1;
 				k = (k + 1) % MBOX_Q;
 			}
@@ -702,13 +761,12 @@ void bmdev_mbox_stop(struct bm_device_info *bmdi)
 
 int bmdev_mbox_submit(struct bm_device_info *bmdi, int hwq_idx, u32 phy_offset,
 		      u32 block_num, u32 group_num, int core_start, int core_num,
-		      u64 *info_out)
+		      pid_t tid, u64 *info_out)
 {
 	int need = (int)block_num + 1;
 	struct bm84x6_mbox_ctx *m;
 	int nmax;
 	int lo, hi;
-	int start = 0;
 	u64 info;
 	unsigned long flags;
 	unsigned long timeout;
@@ -750,32 +808,37 @@ int bmdev_mbox_submit(struct bm_device_info *bmdi, int hwq_idx, u32 phy_offset,
 		if (m->n[hwq_idx] >= MBOX_Q) {
 			ret = -EAGAIN;
 		} else {
-			mbox_queue_pending(m, bmdi);
-			ret = mbox_claim(m, bmdi, lo, hi, need, &start);
-			if (!ret) {
-				struct mbox_job *job = &m->q[hwq_idx][m->t[hwq_idx]];
+			struct mbox_job *job;
 
-				job->phy_offset = phy_offset;
-				job->block_num = block_num;
-				job->start = (u8)start;
-				job->ncores = (u8)need;
-				job->group_idx = 0;
-				job->group_num = (u8)group_num;
-				job->finished = 0;
-				job->posted = jiffies;
-				mbox_post_group(bmdi, job, hwq_idx);
-				mbox_fill_ahead(bmdi, job, hwq_idx);
-				mbox_kick_job(bmdi, job);
-				/* From the first post on, this device's
-				 * completions belong to the mailbox. */
-				bmdev_mbox_take_completion(bmdi, 1);
-				info = mbox_pack(phy_offset, block_num, group_num,
-						 0, start, hwq_idx);
-				m->t[hwq_idx] = (m->t[hwq_idx] + 1) % MBOX_Q;
-				m->n[hwq_idx]++;
-				if (info_out)
-					*info_out = info;
-			}
+			mbox_queue_pending(m, bmdi);
+			job = &m->q[hwq_idx][m->t[hwq_idx]];
+			job->phy_offset = phy_offset;
+			job->block_num = block_num;
+			job->start = 0;
+			job->ncores = (u8)need;
+			job->group_idx = 0;
+			job->group_num = (u8)group_num;
+			job->finished = 0;
+			job->started = 0;
+			job->win_lo = (u8)lo;
+			job->win_hi = (u8)hi;
+			job->tid = tid;
+			job->posted = 0;
+			m->t[hwq_idx] = (m->t[hwq_idx] + 1) % MBOX_Q;
+			m->n[hwq_idx]++;
+			mbox_pump_hwq(m, bmdi, hwq_idx);
+			/* From the first post on, this device's
+			 * completions belong to the mailbox. */
+			bmdev_mbox_take_completion(bmdi, 1);
+			if (job->started)
+				info = mbox_pack(phy_offset, block_num,
+						 group_num, 0, job->start,
+						 hwq_idx);
+			else
+				info = 0;
+			if (info_out)
+				*info_out = info;
+			ret = 0;
 		}
 		spin_unlock_irqrestore(&m->lock, flags);
 		if (!ret)

@@ -22,6 +22,10 @@ struct mbox_job {
 	u8 group_idx;
 	u8 group_num;
 	u8 finished;
+	u8 started;
+	u8 win_lo;
+	u8 win_hi;
+	pid_t tid;
 	unsigned long posted;
 };
 
@@ -51,7 +55,7 @@ struct bm84x6_mbox_ctx {
 int bmdev_mbox_ready(struct bm_device_info *bmdi);
 int bmdev_mbox_submit(struct bm_device_info *bmdi, int hwq_idx, u32 phy_offset,
 		      u32 block_num, u32 group_num, int core_start, int core_num,
-		      u64 *info_out);
+		      pid_t tid, u64 *info_out);
 void bmdev_mbox_start(struct bm_device_info *bmdi);
 void bmdev_mbox_stop(struct bm_device_info *bmdi);
 void bmdev_mbox_show(struct seq_file *s, struct bm_device_info *bmdi);
