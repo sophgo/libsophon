@@ -2847,28 +2847,61 @@ int Bmruntime::get_dynamic_stage_idx(const net_ctx_t* net_ctx, const bm_tensor_t
   return stage_idx;
 }
 
-// Late-resolve the public io addresses of a basic (io_size==0) network against
-// the current shared neuron block base, instead of the base captured at load
-// time. A later model loaded in another context may have resized (relocated)
-// the shared block; the bm_net_info_t snapshot is not updated in that path, so
-// recompute it here at fetch time. Formula matches update_net_context's
-// update_iomem, except the base comes from ComputeMemory::PeekAddr (current
-// value) rather than the stored neuron_mem. Kept as a file-local helper so no
-// new member declaration (and no bmruntime.h change) is needed.
+// 按当前 neuron 块基址重算 basic 网络（io_size==0）的对外 io 地址，而不是沿用
+// load 期记录的基址。后续加载的更大模型可能复用并 Resize() 该块（整块搬迁），
+// 而这条路径不会更新 bm_net_info_t 快照，因此在取 net_info 时重新计算。
+// 公式与 update_net_context 中的 update_iomem 一致，区别只在于基址取自
+// ComputeMemory::PeekAddr 的当前值而非 stage 里保存的 neuron_mem。
+// 保持为文件内静态函数，避免新增成员声明、也就不需要改 bmruntime.h。
+//
+// 该逻辑最初只为 BM1688 + SHARE_MEM 引入（MLIR-982），但形成机制与芯片无关：
+// 所有芯片的 neuron 都通过 ComputeMemory 分配，任何在 net 之间共享的块都可能
+// 被后续模型加载搬迁；因此只要块被共享（SHARE_MEM / SHARE_DYNMEM，或未设标志
+// 时被 ComputeMemory::Create 选中的 Reuse() 块），所有芯片都会遇到同样的
+// bm_net_info_t 快照过期问题。查块 key 的 core_mask 规则与 load 期分配保持一致：
+//   - SHARE_DYNMEM 把 key 折叠为 core_mask = 1（所有 net 共用一块）；
+//   - 否则 malloc_net_memory() 使用 mask 的低 stage->core_num 位。
 static void refresh_basic_io_snapshot(net_ctx_t *nc, ComputeMemory *cm,
-                                      uint64_t ctx_this, const addr_t &trait) {
+                                      uint64_t ctx_this, const addr_t &trait,
+                                      uint32_t flags) {
   std::string key = nc->net_name + "_" + std::to_string(ctx_this);
-  uint64_t cur_base = cm->PeekAddr(key, 1); // SHARE_DYNMEM folds core_mask to 1
-  if (cur_base == 0) return;                // no block (non-shared path etc.) -> leave unchanged
+  // 只有确认所有 stage 都由同一块支撑时才刷新。非 SHARE_DYNMEM 下，多 stage
+  // 的 net 可能每个 stage 各有一块；每 net 的 map 表项只记录最后一次分配的块，
+  // 单个 PeekAddr 得到的基址无法解析所有 stage，不能套用到全部 stage 上。
+  uint64_t first_addr = 0;
+  bool have_first = false;
+  for (auto *st : nc->stage_v) {
+    if (st->neuron_mem.empty()) return; // load 期未分配（PRE_ALLOC/线程池）
+    uint64_t a = bm_mem_get_device_addr_u64(st->neuron_mem[0]);
+    if (!have_first) {
+      first_addr = a;
+      have_first = true;
+    } else if (a != first_addr) {
+      return;
+    }
+  }
   auto &ni = nc->net_info;
   for (int i = 0; i < ni.stage_num && i < (int)nc->stage_v.size(); i++) {
     auto st = nc->stage_v[i];
-    if (st->io_size != 0) continue; // basic only; io_alone lives in a standalone block
+    if (st->io_size != 0) continue; // 仅处理 basic；io_alone 的 io 在独立块中
+    uint32_t stage_mask = 1;
+    uint32_t core_n = st->core_num ? st->core_num : 1;
+    if (core_n < 32) stage_mask = (1u << core_n) - 1u;
+    else stage_mask = 0xffffffffu;
+    uint32_t core_mask =
+        (flags & BM_RUNTIME_SHARE_DYNMEM) ? 1u : stage_mask;
+    uint64_t cur_base = cm->PeekAddr(key, core_mask);
+    if (cur_base == 0 && core_mask != stage_mask) {
+      // 标志可能是在该 net load 之后才设置的（load 时用的是按 stage core 数
+      // 推导出的 mask），这里回退到 load 期的 key。
+      cur_base = cm->PeekAddr(key, stage_mask);
+    }
+    if (cur_base == 0) continue; // 查不到块（非共享路径等）则保持原值
     uint64_t ctx_start = st->ctx_start & trait.offset.mask;
     auto resolve = [&](const tensor_attr_t &t) -> bm_device_mem_t {
-      uint64_t a = t.cmd_addr; // compile-time relative address
+      uint64_t a = t.cmd_addr; // 编译期的相对地址
       uint32_t tag = (a >> trait.tag.start) & trait.tag.mask;
-      if (tag <= kTagActivation) { // coeff/activation segment (basic io is tag2)
+      if (tag <= kTagActivation) { // coeff/activation 段（basic io 为 tag2）
         int idx = get_mem_index(st->ctx_borders, st->ctx_start, a);
         uint64_t off = cur_base - ctx_start - (idx > 0 ? st->ctx_borders[idx - 1] : 0);
         a = (a + off) & trait.offset.mask;
@@ -2889,11 +2922,9 @@ const bm_net_info_t* Bmruntime::get_net_info(int net_idx)
     return NULL;
   }
   auto nc = m_net_ctx_v[net_idx];
-  if ((m_flags & BM_RUNTIME_SHARE_DYNMEM) && backend_->name() == "BM1688") {
-    refresh_basic_io_snapshot(
-        nc, MemoryManager::Instance(m_handles[nc->device_id])->computeMemory().get(),
-        (uint64_t)this, backend_->addr_layout());
-  }
+  refresh_basic_io_snapshot(
+      nc, MemoryManager::Instance(m_handles[nc->device_id])->computeMemory().get(),
+      (uint64_t)this, backend_->addr_layout(), m_flags);
   return &nc->net_info;
 }
 
@@ -2906,11 +2937,9 @@ const bm_net_info_t*  Bmruntime::get_net_info(const string& net_name)
   }
   for (auto v:m_net_ctx_v) {
     if (v->net_name == net_name) {
-      if ((m_flags & BM_RUNTIME_SHARE_DYNMEM) && backend_->name() == "BM1688") {
-        refresh_basic_io_snapshot(
-            v, MemoryManager::Instance(m_handles[v->device_id])->computeMemory().get(),
-            (uint64_t)this, backend_->addr_layout());
-      }
+      refresh_basic_io_snapshot(
+          v, MemoryManager::Instance(m_handles[v->device_id])->computeMemory().get(),
+          (uint64_t)this, backend_->addr_layout(), m_flags);
       return &v->net_info;
     }
   }

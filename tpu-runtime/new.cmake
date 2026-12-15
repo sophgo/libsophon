@@ -173,6 +173,11 @@ target_compile_definitions(bmrt_test PRIVATE
 add_executable(dual_ctx app/dual_ctx.cpp)
 target_link_libraries(dual_ctx bmrt -lrt)
 
+# BM1688 双 context 动态 shape 回填问题（MLIR-982）复现 demo，
+# 用法见源文件头注释：repro_lm_first <lm.bmodel> <vm.bmodel> <inputs_312> <inputs_1008>
+add_executable(repro_lm_first app/repro_lm_first.cpp)
+target_link_libraries(repro_lm_first bmrt -lrt)
+
 set(runner_srcs
     app/model_runner/cnpy.cpp
     app/model_runner/model_runner.cpp)
@@ -198,7 +203,7 @@ endif()
 target_compile_definitions(model_runner PRIVATE
     VER="${revision}")
 set_target_properties(bmrt_static PROPERTIES OUTPUT_NAME bmrt)
-install(TARGETS bmrt bmrt_test bmrt_static model_runner dual_ctx
+install(TARGETS bmrt bmrt_test bmrt_static model_runner dual_ctx repro_lm_first
     LIBRARY DESTINATION lib
     COMPONENT libsophon
     RUNTIME DESTINATION bin

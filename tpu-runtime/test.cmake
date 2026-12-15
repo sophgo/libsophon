@@ -93,3 +93,10 @@ target_link_libraries(multi_ctx bmrt)
 # 与 multi_ctx 一样随 bmrt_test 在 host 和 SoC 交叉构建中产出。
 add_executable(bmrt_bench app/bmrt_bench.cpp)
 target_link_libraries(bmrt_bench bmrt)
+
+# repro_lm_first：BM1688 双 context 动态 shape 回填问题（MLIR-982）复现 demo，
+# 用法见源文件头注释：repro_lm_first <lm.bmodel> <vm.bmodel> <inputs_312> <inputs_1008>
+# 与 new.cmake 里的同名目标保持一致，rebuild_tpu_runtime / rebuild_tpu_runtime_soc
+# 走 ONLY_TEST=1 时也会随其它工具一起编出。
+add_executable(repro_lm_first app/repro_lm_first.cpp)
+target_link_libraries(repro_lm_first bmrt)

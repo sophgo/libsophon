@@ -66,6 +66,12 @@ public:
     }
   }
   bool Reuse() const { return m_reuse; }
+  // 块内绝对地址是否已经发布给应用（经 bm_net_info_t 交出）。
+  // 一旦发布，这个块就绝不能再搬移：应用拿的是裸设备地址，公开 API 没有任何
+  // 使其失效的手段，搬移只会让这些地址指向一个已释放、且随即会被别的分配复用
+  // 的空洞。该标志由 PeekAddr() 置位（在 ComputeMemory 的锁内完成）。
+  bool Published() const { return m_published; }
+  void Publish() { m_published = true; }
 
 private:
   void CleanUp() {
@@ -80,6 +86,8 @@ private:
 
   bm_handle_t m_handle{nullptr};
   bool m_reuse{false};
+  // 块内地址是否已发布给应用，语义见 Published()
+  bool m_published{false};
   bm_device_mem_u64_t m_mem{};
   bool m_auto_release{true};
 };
@@ -98,17 +106,19 @@ public:
 
   void RegisterCustomer(uint64_t addr, uint64_t size, const std::string &name);
 
-  // Read-only lookup of the current device base address of the block bound to
-  // (net_name, core_mask). Returns 0 if absent. Does not allocate or resize.
-  // Used to late-resolve basic io addresses when a network's info is fetched:
-  // after a shared-block resize the block has moved, and this returns the
-  // up-to-date base so callers can recompute absolute io addresses.
+  // 查询 (net_name, core_mask) 所绑定块当前的设备基址，用于取 net_info 时
+  // 迟算 basic 网络的 io 绝对地址。块不存在时返回 0；不做任何分配。
+  // 查到块时会在同一把锁内把它标记为 Published()，表示调用方即将把块内绝对
+  // 地址交给应用。打标放在这里（而不是等调用方重算完地址之后），是为了消除
+  // 与并发 Create() 的竞争：标志一旦置位，扩容请求就不能再 Resize 这个块，
+  // 刚返回给调用方的基址也就不会在其脚下搬走。
   uint64_t PeekAddr(const std::string &net_name, uint32_t core_mask) {
     std::unique_lock<std::mutex> lock(m_mtx);
     auto it = m_memory.find(core_mask);
     if (it == m_memory.end()) return 0;
     auto jt = it->second.find(net_name);
     if (jt == it->second.end()) return 0;
+    jt->second->Publish();
     return jt->second->Addr();
   }
 
