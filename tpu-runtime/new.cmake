@@ -15,40 +15,50 @@ find_package(bmlib REQUIRED)
 find_package(bmodel REQUIRED)
 find_package(Threads REQUIRED)
 
-# --- optional-API guard ------------------------------------------------------
-# bm_tpu_kernel_task_wait_done() (bmlib) was added for mars3/cv84x6 and is not
-# used on the ubuntu22.04 / a2_release_hk_v18_1027 branches. These two branches
-# are prepared for the Hikvision Research Institute and must keep version
-# compatibility: even if libsophon later grows the API, a customer device may
-# still ship an older libbmlib without it, so presence detection is unreliable.
-# Guard purely on the enclosing libsophon branch name: on these branches the
-# call sites are compiled out via BMRT_NO_TPU_KERNEL_WAIT_DONE (conditional
-# compilation, not commented out).
-execute_process(
-    COMMAND git -C ${CMAKE_CURRENT_SOURCE_DIR}/.. rev-parse --abbrev-ref HEAD
-    OUTPUT_VARIABLE LIBSOPHON_BRANCH
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
-    RESULT_VARIABLE LIBSOPHON_BRANCH_RC)
-
-message(STATUS "libsophon branch: ${LIBSOPHON_BRANCH}")
-
-if(LIBSOPHON_BRANCH_RC EQUAL 0 AND
-   (LIBSOPHON_BRANCH STREQUAL "ubuntu22.04" OR
-    LIBSOPHON_BRANCH STREQUAL "a2_release_hk_v18_1027"))
-    add_definitions(-DBMRT_NO_TPU_KERNEL_WAIT_DONE=1)
-    message(STATUS "bm_tpu_kernel_task_wait_done: disabled (Hikvision branch: ${LIBSOPHON_BRANCH}, version compatibility)")
-else()
-    message(STATUS "bm_tpu_kernel_task_wait_done: enabled")
+# --- branch detection: explicit first, git branch-name fallback --------------
+# 1) Preferred: the enclosing libsophon CMakeLists declares its branch in
+#    LIBSOPHON_BRANCH_NAME (a branch-specific literal -> detached HEAD / CI is
+#    fine, the value comes from the checked-out file, not from git).
+# 2) Fallback (standalone ONLY_TEST=1 build that bypasses the libsophon root):
+#    read the current git branch name. A commit-based reverse lookup is NOT
+#    used on purpose — the same commit id can exist on several branches, so it
+#    is ambiguous/unreliable.
+#
+# Policy on the Hikvision branches: the customer device may ship an older
+# libbmlib, so compile out bm_tpu_kernel_task_wait_done() even if this build's
+# libsophon has it. a2_release_hk_v18_1027 additionally uses LOAD_BMODEL (bit7)
+# instead of PRE_ALLOC (bit5) for neuron allocation.
+set(BMRT_LIBSOPHON_BRANCH "")
+set(BMRT_BRANCH_SOURCE "none")
+if(DEFINED LIBSOPHON_BRANCH_NAME AND NOT "${LIBSOPHON_BRANCH_NAME}" STREQUAL "")
+    set(BMRT_LIBSOPHON_BRANCH "${LIBSOPHON_BRANCH_NAME}")
+    set(BMRT_BRANCH_SOURCE "libsophon CMakeLists")
 endif()
 
-# a2_release_hk_v18_1027 branch (Hikvision Research Institute BM1688) switches
-# the load_bmodel neuron-alloc decision from bit5 (PRE_ALLOC) to bit7
-# (LOAD_BMODEL). Guarded by BMRT_A2_RELEASE_HK_v18_1027_BRANCH so every other
-# branch keeps the original bit5-driven behavior.
-if(LIBSOPHON_BRANCH_RC EQUAL 0 AND LIBSOPHON_BRANCH STREQUAL "a2_release_hk_v18_1027")
+if("${BMRT_LIBSOPHON_BRANCH}" STREQUAL "")
+    # git fallback: current branch name only.
+    execute_process(
+        COMMAND git -C ${CMAKE_CURRENT_SOURCE_DIR}/.. rev-parse --abbrev-ref HEAD
+        OUTPUT_VARIABLE _bmrt_branch
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(_bmrt_branch STREQUAL "ubuntu22.04" OR _bmrt_branch STREQUAL "a2_release_hk_v18_1027")
+        set(BMRT_LIBSOPHON_BRANCH "${_bmrt_branch}")
+    endif()
+    set(BMRT_BRANCH_SOURCE "git (branch=${_bmrt_branch})")
+endif()
+
+message(STATUS "tpu-runtime: BMRT_LIBSOPHON_BRANCH=${BMRT_LIBSOPHON_BRANCH} (source: ${BMRT_BRANCH_SOURCE})")
+
+if(BMRT_LIBSOPHON_BRANCH STREQUAL "ubuntu22.04" OR BMRT_LIBSOPHON_BRANCH STREQUAL "a2_release_hk_v18_1027")
+    add_definitions(-DBMRT_NO_TPU_KERNEL_WAIT_DONE=1)
+    message(STATUS "bm_tpu_kernel_task_wait_done: disabled (Hikvision branch: ${BMRT_LIBSOPHON_BRANCH})")
+else()
+    message(STATUS "bm_tpu_kernel_task_wait_done: enabled (branch: ${BMRT_LIBSOPHON_BRANCH})")
+endif()
+
+if(BMRT_LIBSOPHON_BRANCH STREQUAL "a2_release_hk_v18_1027")
     add_definitions(-DBMRT_A2_RELEASE_HK_v18_1027_BRANCH=1)
-    message(STATUS "neuron-alloc: a2_release_hk_v18_1027 branch mode (bit7 LOAD_BMODEL)")
+    message(STATUS "neuron-alloc: a2_release_hk_v18_1027 mode (bit7 LOAD_BMODEL)")
 endif()
 
 set(CMAKE_CXX_STANDARD 17)

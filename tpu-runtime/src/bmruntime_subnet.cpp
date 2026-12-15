@@ -529,12 +529,6 @@ bool Bmruntime::launch_tpu_subnet(net_ctx_t* net_ctx, net_stage_t* stage, const 
   net_info.do_allreduce = net_ctx->do_allreduce;
   net_info.addr_mode = net_ctx->addr_mode;
   net_info.neuron_start_addr.assign(stage->ctx_offset.begin(), stage->ctx_offset.end());
-  // 核心绑定：只传一个槽的大小，固件会自己加上 槽号*size。
-  net_info.neuron_size.assign(stage->neuron_size.begin(), stage->neuron_size.end());
-  // 多子网 stage 在 launch 时按 host 线程租一块 neuron，且一次推理的所有
-  // subnet 必须共用同一个基址，因此包保持 legacy 的 8 word 尾部
-  //（固件里不做按核的槽偏移）。
-  net_info.core_fixed_neuron = false;
   if (backend_->support_dynamic_loading()) {
     net_info.kernel_func_ids = net_ctx->kernel_module_->get_multi_fullnet_func_id(core_list);
   }

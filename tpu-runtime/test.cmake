@@ -7,36 +7,43 @@ message(STATUS "third party: " $ENV{THIRDPARTY_DIR})
 find_package(Threads REQUIRED)
 link_directories($ENV{THIRDPARTY_DIR}/lib)
 
-# --- optional-API guard (kept in sync with new.cmake) ------------------------
-# See new.cmake for rationale. Guard purely on the enclosing libsophon branch
-# name: on the Hikvision branches (ubuntu22.04 / a2_release_hk_v18_1027) the
-# bm_tpu_kernel_task_wait_done() call sites are compiled out via
-# BMRT_NO_TPU_KERNEL_WAIT_DONE (conditional compilation).
-execute_process(
-    COMMAND git -C ${CMAKE_CURRENT_SOURCE_DIR}/.. rev-parse --abbrev-ref HEAD
-    OUTPUT_VARIABLE LIBSOPHON_BRANCH
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
-    RESULT_VARIABLE LIBSOPHON_BRANCH_RC)
-
-message(STATUS "libsophon branch: ${LIBSOPHON_BRANCH}")
-
-if(LIBSOPHON_BRANCH_RC EQUAL 0 AND
-   (LIBSOPHON_BRANCH STREQUAL "ubuntu22.04" OR
-    LIBSOPHON_BRANCH STREQUAL "a2_release_hk_v18_1027"))
-    add_definitions(-DBMRT_NO_TPU_KERNEL_WAIT_DONE=1)
-    message(STATUS "bm_tpu_kernel_task_wait_done: disabled (Hikvision branch: ${LIBSOPHON_BRANCH}, version compatibility)")
-else()
-    message(STATUS "bm_tpu_kernel_task_wait_done: enabled")
+# --- branch detection: explicit first, git branch-name fallback (kept in sync
+# with new.cmake) -------------------------------------------------------------
+# 1) Preferred: LIBSOPHON_BRANCH_NAME from the enclosing libsophon CMakeLists.
+# 2) Fallback: this standalone ONLY_TEST=1 build (rebuild_tpu_runtime_soc) does
+#    not go through the libsophon root, so read the current git branch name.
+#    A commit-based reverse lookup is NOT used on purpose — the same commit id
+#    can exist on several branches, so it is ambiguous/unreliable.
+set(BMRT_LIBSOPHON_BRANCH "")
+set(BMRT_BRANCH_SOURCE "none")
+if(DEFINED LIBSOPHON_BRANCH_NAME AND NOT "${LIBSOPHON_BRANCH_NAME}" STREQUAL "")
+    set(BMRT_LIBSOPHON_BRANCH "${LIBSOPHON_BRANCH_NAME}")
+    set(BMRT_BRANCH_SOURCE "libsophon CMakeLists")
 endif()
 
-# a2_release_hk_v18_1027 branch (Hikvision Research Institute BM1688) switches
-# the load_bmodel neuron-alloc decision from bit5 (PRE_ALLOC) to bit7
-# (LOAD_BMODEL). Guarded by BMRT_A2_RELEASE_HK_v18_1027_BRANCH so every other
-# branch keeps the original bit5-driven behavior.
-if(LIBSOPHON_BRANCH_RC EQUAL 0 AND LIBSOPHON_BRANCH STREQUAL "a2_release_hk_v18_1027")
+if("${BMRT_LIBSOPHON_BRANCH}" STREQUAL "")
+    execute_process(
+        COMMAND git -C ${CMAKE_CURRENT_SOURCE_DIR}/.. rev-parse --abbrev-ref HEAD
+        OUTPUT_VARIABLE _bmrt_branch
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(_bmrt_branch STREQUAL "ubuntu22.04" OR _bmrt_branch STREQUAL "a2_release_hk_v18_1027")
+        set(BMRT_LIBSOPHON_BRANCH "${_bmrt_branch}")
+    endif()
+    set(BMRT_BRANCH_SOURCE "git (branch=${_bmrt_branch})")
+endif()
+
+message(STATUS "tpu-runtime: BMRT_LIBSOPHON_BRANCH=${BMRT_LIBSOPHON_BRANCH} (source: ${BMRT_BRANCH_SOURCE})")
+
+if(BMRT_LIBSOPHON_BRANCH STREQUAL "ubuntu22.04" OR BMRT_LIBSOPHON_BRANCH STREQUAL "a2_release_hk_v18_1027")
+    add_definitions(-DBMRT_NO_TPU_KERNEL_WAIT_DONE=1)
+    message(STATUS "bm_tpu_kernel_task_wait_done: disabled (Hikvision branch: ${BMRT_LIBSOPHON_BRANCH})")
+else()
+    message(STATUS "bm_tpu_kernel_task_wait_done: enabled (branch: ${BMRT_LIBSOPHON_BRANCH})")
+endif()
+
+if(BMRT_LIBSOPHON_BRANCH STREQUAL "a2_release_hk_v18_1027")
     add_definitions(-DBMRT_A2_RELEASE_HK_v18_1027_BRANCH=1)
-    message(STATUS "neuron-alloc: a2_release_hk_v18_1027 branch mode (bit7 LOAD_BMODEL)")
+    message(STATUS "neuron-alloc: a2_release_hk_v18_1027 mode (bit7 LOAD_BMODEL)")
 endif()
 
 include(gen_kernel_header.cmake)
