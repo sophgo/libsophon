@@ -687,6 +687,8 @@ bm_status_t bm_dev_request(bm_handle_t *handle, int devid) {
 	ctx->dev_id = devid;
 
 #ifdef __linux__
+	pthread_mutex_init(&ctx->tpu_kernel_task_mtx, NULL);
+	pthread_cond_init(&ctx->tpu_kernel_task_cv, NULL);
 #ifdef USING_CMODEL
 	// ctx->device_mem_size = cmodel_get_global_mem_size(devid);
 	bm_device_manager *bm_dev_mgr = bm_device_manager::get_dev_mgr();
@@ -851,6 +853,8 @@ void bm_dev_free(bm_handle_t handle) {
 	}
 	bm_destroy_ctx(handle);
 #endif
+	pthread_mutex_destroy(&handle->tpu_kernel_task_mtx);
+	pthread_cond_destroy(&handle->tpu_kernel_task_cv);
 	delete handle;
 #else
 	if (handle->pDeviceInterfaceDetail) {
@@ -863,6 +867,53 @@ void bm_dev_free(bm_handle_t handle) {
 	}
 	free(handle);
 #endif
+}
+
+bm_status_t bm_tpu_kernel_task_begin(bm_handle_t handle) {
+#ifdef __linux__
+	if (handle == nullptr) {
+		bmlib_log(BMLIB_RUNTIME_LOG_TAG, BMLIB_LOG_ERROR,
+			"handle is nullptr %s: %s: %d\n", __FILE__, __func__, __LINE__);
+		return BM_ERR_PARAM;
+	}
+	pthread_mutex_lock(&handle->tpu_kernel_task_mtx);
+	handle->tpu_kernel_task_pending++;
+	pthread_mutex_unlock(&handle->tpu_kernel_task_mtx);
+#endif
+	return BM_SUCCESS;
+}
+
+bm_status_t bm_tpu_kernel_task_end(bm_handle_t handle) {
+#ifdef __linux__
+	if (handle == nullptr) {
+		bmlib_log(BMLIB_RUNTIME_LOG_TAG, BMLIB_LOG_ERROR,
+			"handle is nullptr %s: %s: %d\n", __FILE__, __func__, __LINE__);
+		return BM_ERR_PARAM;
+	}
+	pthread_mutex_lock(&handle->tpu_kernel_task_mtx);
+	if (handle->tpu_kernel_task_pending > 0) {
+		handle->tpu_kernel_task_pending--;
+	}
+	pthread_cond_broadcast(&handle->tpu_kernel_task_cv);
+	pthread_mutex_unlock(&handle->tpu_kernel_task_mtx);
+#endif
+	return BM_SUCCESS;
+}
+
+bm_status_t bm_tpu_kernel_task_wait_done(bm_handle_t handle) {
+#ifdef __linux__
+	if (handle == nullptr) {
+		bmlib_log(BMLIB_RUNTIME_LOG_TAG, BMLIB_LOG_ERROR,
+			"handle is nullptr %s: %s: %d\n", __FILE__, __func__, __LINE__);
+		return BM_ERR_PARAM;
+	}
+	pthread_mutex_lock(&handle->tpu_kernel_task_mtx);
+	while (handle->tpu_kernel_task_pending > 0) {
+		pthread_cond_wait(&handle->tpu_kernel_task_cv, &handle->tpu_kernel_task_mtx);
+	}
+	pthread_mutex_unlock(&handle->tpu_kernel_task_mtx);
+#endif
+	return BM_SUCCESS;
 }
 
 bm_status_t bm_get_profile(bm_handle_t handle, bm_profile_t *profile)

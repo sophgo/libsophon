@@ -21,9 +21,14 @@
 
 RUNTIME_DIR=$(realpath `dirname ${BASH_SOURCE}`/..)
 THIRDPARTY_DIR=$RUNTIME_DIR/build_thirdparty
-LIBSOPHON_DIR=$(realpath $RUNTIME_DIR/..)
 
-PREBUILT_DIR=`cd $RUNTIME_DIR/../../bm_prebuilt_toolchains && pwd`
+if [ -d "$RUNTIME_DIR/../../bm_prebuilt_toolchains" ];then
+    PREBUILT_DIR=$(realpath $RUNTIME_DIR/../../bm_prebuilt_toolchains)
+    LIBSOPHON_DIR=$(realpath $RUNTIME_DIR/..)
+else
+    PREBUILT_DIR=$(realpath $RUNTIME_DIR/../bm_prebuilt_toolchains)
+    LIBSOPHON_DIR=$(realpath $RUNTIME_DIR/../libsophon)
+fi
 CROSS_TOOLCHAIN=$PREBUILT_DIR/gcc-linaro-6.3.1-2017.05-x86_64_aarch64-linux-gnu/
 C_COMPILER=$CROSS_TOOLCHAIN/bin/aarch64-linux-gnu-gcc
 CXX_COMPILER=$CROSS_TOOLCHAIN/bin/aarch64-linux-gnu-g++
@@ -76,6 +81,7 @@ cp -v tpu-cpuop/build/*.so* $THIRDPARTY_DIR/lib/
 cp -v tpu-bmodel/build/*.a $THIRDPARTY_DIR/lib/
 cp -v tpu-bmodel/build/tpu_model $THIRDPARTY_DIR/bin
 cp -v bmlib/include/bmlib_runtime.h $THIRDPARTY_DIR/include
+cp -v bmlib/include/bmlib_type.h $THIRDPARTY_DIR/include
 cp -v bmlib/src/*.h $THIRDPARTY_DIR/include
 cp -v tpu-common/base/* $THIRDPARTY_DIR/include
 cp -r tpu-bmodel/include/* $THIRDPARTY_DIR/include

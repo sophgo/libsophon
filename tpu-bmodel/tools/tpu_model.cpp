@@ -5,6 +5,7 @@
  * Created Time: 2018-06-19 15:34
  */
 #include <stdio.h>
+#include <algorithm>
 #include <fstream>
 #ifdef __linux__
 #include <unistd.h>
@@ -538,6 +539,29 @@ inline void update_addr_1688(uint32_t *cmd, uint64_t coeff_limit, const int64_t 
   }
 }
 
+// CV84X6 address: 5-bit region tag and 40-bit offset.
+inline void update_addr_cv84x6(uint32_t *cmd, uint64_t coeff_limit, const int64_t ctx_offset, std::vector<addr_update_t>& addr_v) {
+  const uint32_t ADDR_HIGH_MASK = 0x1fff;  // tag(5 bit) + offset bit[39:32]
+  uint64_t addr = ((uint64_t)(cmd[1] & ADDR_HIGH_MASK) << 32) | ((uint64_t)cmd[0]);
+  if ((addr >> 40) != 1) {
+    return;
+  }
+  uint64_t fix_addr = addr;
+  for (const auto &update : addr_v) {
+    if (addr >= update.addr && addr - update.addr < update.size) {
+      fix_addr += update.offset;
+      break;
+    }
+  }
+  if ((fix_addr >> 40) != 1) {
+    FATAL("CV84X6 coefficient relocation exceeds its 40-bit region");
+  }
+  if (fix_addr != addr) {
+    cmd[0] = fix_addr & 0xffffffff;
+    cmd[1] = (cmd[1] & ~ADDR_HIGH_MASK) | ((uint32_t)((fix_addr >> 32) & ADDR_HIGH_MASK));
+  }
+}
+
 void update_cmd(uint32_t* cmd, bool last_cmd, uint64_t coeff_limit, int64_t ctx_offset,
                 std::vector<addr_update_t>& addr_v, std::string arch) {
   // cmd type: 0:DMA_tensor, 1:DMA_matrix, 2:DMA_masked_select, 3:DMA_general
@@ -564,6 +588,18 @@ void update_cmd(uint32_t* cmd, bool last_cmd, uint64_t coeff_limit, int64_t ctx_
         update_addr_1688(cmd+20, coeff_limit, ctx_offset, addr_v);
       }
     }
+  } else if ("CV84X6" == arch) {
+    if (!last_cmd) {
+      // CV84X6 keeps 5 bits of cmd type, and DMA_sys carries no start address
+      int cmd_type = (cmd[1] & 0x1f);
+      if (cmd_type == 6) return;
+      update_addr_cv84x6(cmd+16, coeff_limit, ctx_offset, addr_v);
+      update_addr_cv84x6(cmd+18, coeff_limit, ctx_offset, addr_v);
+      // fix index_tensor or mask_tensor addr
+      if (cmd_type == 2 || cmd_type == 7 || cmd_type == 8 || cmd_type == 0xa || cmd_type == 0xb) {
+        update_addr_cv84x6(cmd+20, coeff_limit, ctx_offset, addr_v);
+      }
+    }
   } else {
     FATAL("Unkown BM TPU");
   }
@@ -583,6 +619,13 @@ static uint32_t get_gdma_cmd_len(const uint8_t *gdma_buffer, uint64_t start_offs
     // sys end
     if (last_cmd) {
       len = (start_offset + 16 - 1 + 128) / 128 - start_offset;
+    }
+  } else if ("CV84X6" == arch) {
+    uint32_t cmd_head[2] = {0};
+    memcpy(cmd_head, gdma_buffer + start_offset, sizeof(cmd_head));
+    // CV84X6 DMA_sys is 16 bytes; other commands are 96 bytes.
+    if ((cmd_head[1] & 0x1f) == 0x6) { // DMA_sys
+      len = 16;
     }
   } else if ("BM1684X" == arch) {
     // sys end
@@ -606,7 +649,8 @@ void update_cmd_group(ModelGen &model_gen, ModelCtx* model_ctx,
   for (uint32_t i = 0; i < cmd_group.size(); i++) {
     gdam_total_cmd_byte += cmd_group[i]->gdma_cmd_byte;
   }
-  if (gdam_total_cmd_byte > 0) {
+  // CV84X6 also needs to copy BDC-only command groups.
+  if (gdam_total_cmd_byte > 0 || model_ctx->model()->chip()->str() == "CV84X6") {
     for (uint32_t group_idx = 0; group_idx < cmd_group.size(); group_idx++) {
       uint64_t gdma_offset = 0;
       // copy bdc command, do not change
@@ -973,6 +1017,10 @@ size_t combine_bmodels_coeff(ModelGen &model_gen, vector<shared_ptr<MODEL_CTX_T>
     auto &model_info = model_vec[model_idx];
     auto model = model_info->model_ctx->model();
     auto param = model->net()->Get(0)->parameter()->Get(0);
+    if (model->chip()->str() == "CV84X6") {
+      // Preserve the number of devices for CV84X6 models.
+      device_num = std::max(device_num, model->device_num());
+    }
     // check model is signal net, signal stage. or combined model
     assert(model->net()->size() == 1 && model->net()->Get(0)->parameter()->size() == 1 ||
            model->bmodel_type() == 1);
@@ -1009,8 +1057,8 @@ size_t combine_bmodels_coeff(ModelGen &model_gen, vector<shared_ptr<MODEL_CTX_T>
     memcpy(dynamic_buffer.data() + dynamic_base_size, new_buffer.get() + param->dynamic_combined_coeff_offset(), dynamic_coeff_size);
     dynamic_base_size += dynamic_coeff_size;
     // update addr_v
-    if (model->chip()->str() == "BM1684X") {
-      // BM1684X save real address. addr = base_addr + offset;
+    if (model->chip()->str() == "BM1684X" || model->chip()->str() == "CV84X6") {
+      // Include the coefficient base address and CV84X6 region tag.
       auto cur_coeff_addr = param->coeff_mem()->address();
       for (int i = 0; i < addr_update_v[model_idx].size(); ++i) {
         addr_update_v[model_idx][i].addr += cur_coeff_addr;
@@ -1095,8 +1143,12 @@ size_t combine_bmodels_coeff(ModelGen &model_gen, vector<shared_ptr<MODEL_CTX_T>
           exit(-1);
           return 0;
         }
-        int64_t ctx_offset = coeff_addr + base_size - (param->io_size > 0 ? param->io_addr : param->ctx_addr);
-        ctx_offset = ctx_offset > 0 ? ctx_offset : 0;
+        // CV84X6 coefficient and neuron regions have independent base tags.
+        int64_t ctx_offset = 0;
+        if (model->chip()->str() != "CV84X6") {
+          ctx_offset = coeff_addr + base_size - (param->io_size > 0 ? param->io_addr : param->ctx_addr);
+          ctx_offset = ctx_offset > 0 ? ctx_offset : 0;
+        }
         // update static cmd
         uint64_t coeff_limit = param->io_size > 0 ? param->io_addr : param->ctx_addr;
         update_static_cmd(model_gen, model_info->model_ctx.get(), param,
@@ -1149,6 +1201,7 @@ size_t combine_bmodels_coeff(ModelGen &model_gen, vector<shared_ptr<MODEL_CTX_T>
   for (uint32_t idx = 0; idx < model_vec.size(); idx++) {
     auto &model_info = model_vec[idx];
     for (auto &net_index : model_info->net_index_v) {
+      // the coeff and the commands are both handled above, keep them as is
       update_net(model_gen, *model_info->model_ctx, net_index->net_idx,
                  net_index->stage_idx, true, true);
     }

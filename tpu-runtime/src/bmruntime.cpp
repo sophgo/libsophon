@@ -16,6 +16,7 @@
 #include <cmath>
 #include <map>
 #include <numeric>
+// #include <sys/syscall.h>  // debug only: syscall(SYS_gettid) for the disabled per-thread trace logs below
 #include "bmlib_runtime.h"
 #include "bmruntime_common.h"
 #include "bmruntime_context.hpp"
@@ -279,6 +280,70 @@ void Bmruntime::init_flags()
     // if only one core, we can share neuron memory as default
     m_flags |= BM_RUNTIME_SHARE_MEM;
   }
+  if (backend_->name() == "CV84X6") {
+    // cv84x6 默认走"线程级共享 neuron"（方案 D）：同一 Bmruntime 内、同一
+    // launch 线程的所有 net/stage 共用一块，按线程分桶隔离并发。
+    // 只要应用随后通过 bmrt_set_flags 设置 SHARE_MEM / SHARE_DYNMEM，
+    // use_thread_share_dynmem() 就会让位给原有的共享语义（见该函数）。
+    m_flags |= BM_RUNTIME_THREAD_SHARE_DYNMEM;
+  }
+}
+
+bool Bmruntime::use_thread_share_dynmem() const {
+  return backend_->name() == "CV84X6" &&
+         (m_flags & BM_RUNTIME_THREAD_SHARE_DYNMEM) &&
+         !(m_flags & (BM_RUNTIME_SHARE_MEM | BM_RUNTIME_SHARE_DYNMEM));
+}
+
+std::shared_ptr<DevMem> Bmruntime::acquire_thread_neuron(int devid,
+                                                         uint64_t size) {
+  const auto tid = std::this_thread::get_id();
+  size = ALIGN(size, (uint64_t)4096);
+  std::unique_lock<std::mutex> lk(m_thread_neuron_mutex);
+  auto &bucket = m_thread_neuron_buckets[tid];
+  bucket.device_id = devid;
+  if (bucket.dirty) {
+    // 本线程上一次 launch 可能还在读/写这块（launch_static 是异步的），
+    // 复用前必须排空。84x6 上 bm_thread_sync_from_core 等待的是"当前 host
+    // 线程的 api_inflight == 0"，与 core_id 无关，因此传 0 即可覆盖全部核。
+    lk.unlock();
+    bm_thread_sync_from_core(m_handles[devid], 0);
+    lk.lock();
+    bucket.dirty = false;
+  }
+  if (!bucket.mem) {
+    bucket.mem = DevMem::CreateAutoManaged(m_handles[devid], size, true);
+    bucket.size = size;
+  } else if (size > bucket.size) {
+    // 已先排空本线程在飞 API，Resize（free+malloc）不会让旧块在被使用时释放。
+    bucket.mem->Resize(size);
+    bucket.size = size;
+  }
+  BMRT_LOG(DEBUG, "thread neuron bucket dev=%d size=0x%lx addr=0x%lx", devid,
+           (unsigned long)bucket.size, (unsigned long)bucket.mem->Addr());
+  return bucket.mem;
+}
+
+void Bmruntime::mark_thread_neuron_dirty() {
+  if (!use_thread_share_dynmem()) return;
+  std::lock_guard<std::mutex> lk(m_thread_neuron_mutex);
+  m_thread_neuron_buckets[std::this_thread::get_id()].dirty = true;
+}
+
+void Bmruntime::release_thread_neuron_buckets() {
+  std::unique_lock<std::mutex> lk(m_thread_neuron_mutex);
+  for (auto &kv : m_thread_neuron_buckets) {
+    auto &bucket = kv.second;
+    if (bucket.dirty && bucket.mem) {
+      lk.unlock();
+      bm_thread_sync_from_core(m_handles[bucket.device_id], 0);
+      lk.lock();
+      bucket.dirty = false;
+    }
+  }
+  // DevMem 析构负责 bm_free_device_u64；桶属于本 Bmruntime 实例，
+  // 在 handle 仍有效时释放（~Bmruntime 里于 free_bm_handle 之前调用）。
+  m_thread_neuron_buckets.clear();
 }
 
 void Bmruntime::init()
@@ -291,6 +356,17 @@ void Bmruntime::init()
   m_net_ctx_v.reserve(1024);
   m_net_cascade_v.reserve(1024);
   using_map = true;
+
+  // read cascade filter dev id from env
+  {
+    const char* env_str = getenv("BMRT_CASCADE_FILTER_DEV_ID");
+    if (env_str != nullptr) {
+      int val = atoi(env_str);
+      if (val >= 0) {
+        m_cascade_filter_dev_id = val;
+      }
+    }
+  }
   if (backend_->name_verify("BM1688")) {
     uint32_t core_num = 1;
     bm_get_tpu_core_num(m_handles[0], &core_num);
@@ -433,14 +509,22 @@ void Bmruntime::free_device_memory() {
     must_free_device_mem_u64(id, dev_mem);
   }
 }
+
 void Bmruntime::free_net_memory(const net_ctx_t *net_ctx) {
   auto dev_id = net_ctx->device_id;
-  auto mem = MemoryManager::Instance(dev_id)->computeMemory();
+  auto mem = MemoryManager::Instance(m_handles[dev_id])->computeMemory();
+  if (m_flags & BM_RUNTIME_SHARE_DYNMEM) {
+    // if share mem, only free the first stage neuron mem
+    mem->Destroy(net_ctx->net_name + "_" + std::to_string((uint64_t)this),
+                 net_ctx->stage_v[0]->neuron_size[0]);
+    return;
+  }
   for (auto &stage : net_ctx->stage_v) {
     mem->Destroy(net_ctx->net_name + "_" + std::to_string((uint64_t)this),
                  stage->neuron_size[0]);
   }
 }
+
 /* free subnet & dynamic neuron & net info & net_cascade */
 void Bmruntime::free_network_contexts_and_cascades() {
   for (auto net_ctx : m_net_ctx_v) {
@@ -459,7 +543,7 @@ void Bmruntime::free_network_contexts_and_cascades() {
 void Bmruntime::free_coeff_mem() {
   for (auto &ctx : m_net_ctx_v) {
     auto devid = ctx->device_id;
-    auto &coeff_mem = MemoryManager::Instance(devid)->coeffMemory();
+    auto &coeff_mem = MemoryManager::Instance(m_handles[devid])->coeffMemory();
     for (auto i = 0; i < ctx->stage_v.size(); ++i) {
       coeff_mem->Destroy(ctx->net_name + "_" + std::to_string((uint64_t)this));
     }
@@ -485,6 +569,9 @@ void Bmruntime::destory_without_coeff()
   // step1: uninit cpu handles
   uninit_cpu_handles();
 
+  // 排空并释放本实例的线程共享 neuron 桶（handle 仍有效）。
+  release_thread_neuron_buckets();
+
   // step2: free device memory
   free_device_memory();
 
@@ -502,6 +589,9 @@ Bmruntime::~Bmruntime()
 {
   // step1: uninit cpu handles
   uninit_cpu_handles();
+
+  // 先排空并释放本实例的线程共享 neuron 桶（此时 handle 仍有效）。
+  release_thread_neuron_buckets();
 
   // step2: free device memory
   free_device_memory();
@@ -843,6 +933,17 @@ bool Bmruntime::launch_ir(net_ctx_t* net_ctx, net_stage_t* stage,
   net_info.core_ids = core_list;
   net_info.all_reduce_param = net_ctx->do_allreduce ? &(net_ctx->allreduce_param) : nullptr;
 
+  if (m_flags & BM_RUNTIME_YIELD_TO_KERNEL_TASK) {
+#ifdef BMRT_NO_TPU_KERNEL_WAIT_DONE
+    BMRT_LOG(WARNING, "BM_RUNTIME_YIELD_TO_KERNEL_TASK is not supported by this "
+                      "bmlib version, ignored");
+#else
+    bm_status_t yield_st = bm_tpu_kernel_task_wait_done(m_handles[devid]);
+    if (BM_SUCCESS != yield_st) {
+      BMRT_LOG(WRONG, "bm_tpu_kernel_task_wait_done failed in launch_ir, status:%d", yield_st);
+    }
+#endif
+  }
   status = backend_->launcher()->dynamic_subnet(m_handles[devid], net_info);
 
   if (status == BM_SUCCESS) {
@@ -942,7 +1043,17 @@ Bmruntime::fill_tpu_net_info(net_ctx_t *net_ctx, net_stage_t *stage,
         stage->core_commands[core_idx].bdc_mem.addr;
     core_command[core_idx].gdma_cmd_addr =
         stage->core_commands[core_idx].gdma_mem.addr;
-    core_command[core_idx].cdma_cmd_addr = 0;
+    memset(core_command[core_idx].cdma_cmd_addrs, 0,
+           sizeof(core_command[core_idx].cdma_cmd_addrs));
+    memset(core_command[core_idx].cdma_cmd_nums, 0,
+           sizeof(core_command[core_idx].cdma_cmd_nums));
+    for (size_t i = 0; i < stage->core_commands[core_idx].cdma_mem.size() &&
+                      i < 2; i++) {
+      core_command[core_idx].cdma_cmd_addrs[i] =
+          stage->core_commands[core_idx].cdma_mem[i].addr;
+      core_command[core_idx].cdma_cmd_nums[i] =
+          stage->core_commands[core_idx].cdma_mem[i].dword_len;
+    }
     core_command[core_idx].hau_cmd_addr =
         stage->core_commands[core_idx].hau_mem.addr;
     core_command[core_idx].sdma_cmd_addr =
@@ -959,8 +1070,12 @@ Bmruntime::fill_tpu_net_info(net_ctx_t *net_ctx, net_stage_t *stage,
   net_info.core_commands = std::move(core_command);
   net_info.core_list = core_list;
   net_info.coeff_start_addr = stage->coeff_offset;
+  net_info.io_start_addr = stage->io_start;
+  net_info.io_mem_offset = stage->io_offset;
   net_info.neuron_start_addr.assign(stage->ctx_offset.begin(),
                                     stage->ctx_offset.end());
+  net_info.neuron_size.assign(stage->neuron_size.begin(),
+                              stage->neuron_size.end());
 
   if (backend_->support_dynamic_loading()) {
     net_info.kernel_func_ids = net_ctx->kernel_module_->get_multi_fullnet_func_id(core_list);
@@ -985,7 +1100,7 @@ bool Bmruntime::launch_static(net_ctx_t* net_ctx, net_stage_t* stage,
   if (m_profile->is_enabled()) {
     for(size_t core_idx=0; core_idx < core_list.size(); core_idx++){
       const size_t group_num = stage->core_commands[core_idx].bdc_id.size();
-      auto cmd_num = m_profile->record_subnet_cmd_info(core_idx,
+      auto cmd_num = m_profile->record_subnet_cmd_info(core_list[core_idx],
           stage->core_commands[core_idx].gdma_mem.addr, 0,
           stage->core_commands[core_idx].bdc_mem.addr, 0,
           group_num);
@@ -995,6 +1110,17 @@ bool Bmruntime::launch_static(net_ctx_t* net_ctx, net_stage_t* stage,
       }
 
     }
+  }
+  if (m_flags & BM_RUNTIME_YIELD_TO_KERNEL_TASK) {
+#ifdef BMRT_NO_TPU_KERNEL_WAIT_DONE
+    BMRT_LOG(WARNING, "BM_RUNTIME_YIELD_TO_KERNEL_TASK is not supported by this "
+                      "bmlib version, ignored");
+#else
+    bm_status_t yield_st = bm_tpu_kernel_task_wait_done(m_handles[devid]);
+    if (BM_SUCCESS != yield_st) {
+      BMRT_LOG(WRONG, "bm_tpu_kernel_task_wait_done failed in launch_static, status:%d", yield_st);
+    }
+#endif
   }
   bm_status_t status = backend_->launcher()->static_subnet(m_handles[devid], net_info);
   if (BM_SUCCESS != status) {
@@ -1239,30 +1365,44 @@ std::vector<int> Bmruntime::get_core_list_from_core_mask(uint32_t dyn_core_mask)
 }
 
 void Bmruntime::malloc_net_memory(const net_ctx_t *net_ctx, net_stage_t *stage,
-                                  std::vector<int> core_ids) {
+                                  uint32_t core_mask) {
+  if (use_thread_share_dynmem()) {
+    // 线程共享池：load 期不按 (net, core_mask) 分配，launch 时由
+    // update_net_context 从本线程的桶里取（占位以满足 size()==1 的结构假设）。
+    stage->neuron_mem = {bm_mem_from_device_u64(0, 0)};
+    return;
+  }
   auto dev_id = net_ctx->device_id;
   // malloc compute memory
-  uint32_t core_mask = 0;
-  if (!core_ids.empty()) {
-    for (auto &id : core_ids) {
-      core_mask |= (1 << id);
-    }
-  } else {
-    for (int id = 0; id < stage->core_num; id++) {
-      core_mask |= (1 << id);
-    }
-    if (stage->core_num != backend_->core_num()) {
-      // core_mask = -1 means it won't bind to any core at present
-      // but it will be bind to core while kernel-launching
-      core_mask = -1;
+  // unit test for data parallel, inference with multiple cores with same bmodel
+  const char *enable_dp = getenv("BMRT_DP_NUM");
+  int dp_num = 1;
+  if (enable_dp) {
+    dp_num = std::stoi(enable_dp);
+    BMRT_ASSERT_INFO(
+        dp_num * stage->core_num <= backend_->core_num(),
+        "Inference cores number [%d] is larger than the number of cores [%d]",
+        dp_num * stage->core_num, backend_->core_num());
+    if (stage->neuron_mem.empty()) {
+      stage->neuron_size[0] = ALIGN(stage->neuron_size[0], 4096) * dp_num;
     }
   }
+
   BMRT_ASSERT_INFO(stage->neuron_size.size() == 1,
                    "Error: only support one neuron memory for now");
-  auto mem = MemoryManager::Instance(dev_id)->computeMemory();
-  bool multi_subnet = stage->subnet_num > 1;
-  bool mem_reused = !backend_->instruct_converted() &&
-                    (!multi_subnet || (m_flags & BM_RUNTIME_SHARE_DYNMEM));
+  auto mem = MemoryManager::Instance(m_handles[dev_id])->computeMemory();
+  // fixA(MLIR-976): restore conditional reuse, BM1684X only. The unconditional
+  // form (3056716) lets distinct multi-subnet (dynamic) models share one neuron
+  // block; a later bigger model triggers an in-place Resize() that relocates the
+  // shared block while earlier models still hold its old address -> freed block
+  // is handed to coeff -> dangling write corrupts coeff. Do not reuse for
+  // multi-subnet models unless SHARE_DYNMEM is requested. Chip-filtered to
+  // BM1684X; every other chip keeps the 3056716 unconditional behavior.
+  bool mem_reused = !backend_->instruct_converted();
+  if (backend_->name() == "BM1684X") {
+    bool multi_subnet = stage->subnet_num > 1;
+    mem_reused = mem_reused && (!multi_subnet || (m_flags & BM_RUNTIME_SHARE_DYNMEM));
+  }
   std::string name = net_ctx->net_name + "_" + std::to_string((uint64_t)this);
   auto compute_context =
       mem->Create(name, stage->neuron_size[0], core_mask, mem_reused);
@@ -1271,16 +1411,73 @@ void Bmruntime::malloc_net_memory(const net_ctx_t *net_ctx, net_stage_t *stage,
 
 void Bmruntime::update_net_context(const net_ctx_t *net_ctx, net_stage_t *stage,
                                    uint32_t core_mask) {
+  if (use_thread_share_dynmem()) {
+    // 线程共享池：本 launch 线程的桶即为本 stage 的 neuron（同一线程的所有
+    // net/stage 共用一块），基址以池当前值为准（Resize 后可能已搬移）。
+    const int dev_id = net_ctx->device_id;
+    const u64 need = stage->neuron_size.empty() ? 0 : stage->neuron_size[0];
+    auto memory = acquire_thread_neuron(dev_id, need);
+    stage->neuron_mem = {memory->Mem()};
+    const uint64_t ctx_start = stage->ctx_start & backend_->addr_layout().offset.mask;
+    const uint64_t dynamic_ctx_start =
+        stage->dynamic_ctx_start & backend_->addr_layout().offset.mask;
+    const uint64_t base = memory->Addr();
+    for (size_t i = 0; i < stage->ctx_offset.size(); ++i) {
+      uint64_t off = 0, dyn_off = 0;
+      if (need > 0) {
+        off = base - ctx_start;
+        dyn_off = base - dynamic_ctx_start;
+        if (i > 0) {
+          off -= stage->ctx_borders[i - 1];
+          dyn_off -= stage->ctx_borders[i - 1];
+        }
+      }
+      stage->ctx_offset[i] = off;
+      stage->dynamic_ctx_offset[i] = dyn_off;
+    }
+  } else {
   // compute memory also named as neuron memory, maybe changed with dynamic
   // malloc
+  if (stage->neuron_mem.empty()
+#ifdef BMRT_A2_RELEASE_HK_v18_1027_BRANCH
+      ) {
+    // Hikvision a2_release_hk_v18_1027 branch: load_bmodel may skip alloc when
+    // bit7 (LOAD_BMODEL) is 0, so always backfill here when empty.
+    malloc_net_memory(net_ctx, stage, core_mask);
+  }
+#else
+      && (m_flags & BM_RUNTIME_NEURON_MEM_IN_PRE_ALLOC)) {
+    // on-demand alloc: neuron_mem not allocated in load stage, allocate now.
+    // Unchanged for every other branch: only backfill under PRE_ALLOC.
+    malloc_net_memory(net_ctx, stage, core_mask);
+  }
+#endif
   BMRT_ASSERT_INFO(stage->neuron_mem.size() == 1,
                    "only support one compute memory");
-  bool mem_reused =
-      !backend_->instruct_converted() &&
-      (stage->subnet_num <= 1 || (m_flags & BM_RUNTIME_SHARE_DYNMEM));
+#if 0  // debug trace: shared-stage address state on entry (before this core overwrites it)
+  {
+    uint64_t old_addr = stage->neuron_mem.empty() ? 0 :
+        stage->neuron_mem[0].u.device.device_addr;
+    uint64_t old_ctxoff = stage->ctx_offset.empty() ? 0 : stage->ctx_offset[0];
+    BMRT_LOG(INFO,
+      "[dbg][upd-in ] tid=%ld stage=%p core_mask=0x%x flags=0x%x "
+      "addr_mode=%d io_size=%lu subnet_num=%d old_neuron[0]=0x%lx old_ctxoff[0]=0x%lx",
+      (long)syscall(SYS_gettid), (void*)stage, core_mask, m_flags,
+      net_ctx->addr_mode, (unsigned long)stage->io_size, stage->subnet_num,
+      (unsigned long)old_addr, (unsigned long)old_ctxoff);
+  }
+#endif
+  if (m_flags & BM_RUNTIME_SHARE_DYNMEM) {
+    core_mask = 1; // share memory between cores, so set core_mask to 0 when malloc and launch
+  }
+  // fixA(MLIR-976): restore conditional reuse, BM1684X only (see malloc_net_memory).
+  bool mem_reused = !backend_->instruct_converted();
+  if (backend_->name() == "BM1684X") {
+    mem_reused = mem_reused && (stage->subnet_num <= 1 || (m_flags & BM_RUNTIME_SHARE_DYNMEM));
+  }
   auto dev_id = net_ctx->device_id;
   std::string net_name = net_ctx->net_name + "_" + std::to_string((uint64_t)this);
-  const auto context = MemoryManager::Instance(dev_id)->computeMemory();
+  const auto context = MemoryManager::Instance(m_handles[dev_id])->computeMemory();
   auto memory =
       context->Get(net_name, stage->neuron_size[0], core_mask, mem_reused);
   if (stage->neuron_mem[0].u.device.device_addr != memory->Addr()) {
@@ -1302,6 +1499,7 @@ void Bmruntime::update_net_context(const net_ctx_t *net_ctx, net_stage_t *stage,
       stage->ctx_offset[i] -= stage->ctx_borders[i - 1];
       stage->dynamic_ctx_offset[i] -= stage->ctx_borders[i - 1];
     }
+  }
   }
 
   // update inputs and outputs memory
@@ -1342,6 +1540,13 @@ void Bmruntime::update_net_context(const net_ctx_t *net_ctx, net_stage_t *stage,
           bm_mem_from_device(addr, subnet.second.tensor_info.device_mem.size);
     }
   }
+#if 0  // debug trace: shared-stage address state after this core's write
+  BMRT_LOG(INFO,
+    "[dbg][upd-out] tid=%ld stage=%p core_mask=0x%x new_neuron[0]=0x%lx new_ctxoff[0]=0x%lx",
+    (long)syscall(SYS_gettid), (void*)stage, core_mask,
+    (unsigned long)stage->neuron_mem[0].u.device.device_addr,
+    (unsigned long)(stage->ctx_offset.empty() ? 0 : stage->ctx_offset[0]));
+#endif
 }
 
 void Bmruntime::update_base_addrs_for_io_reloc(std::vector<u64>* user_io_addrs,
@@ -1392,26 +1597,28 @@ void Bmruntime::fix_io_tensor_info_for_io_reloc(std::vector<tpu_tensor_info_t>& 
 
 void Bmruntime::pre_alloc_neuron_multi_cores(
     int net_idx, int stage_idx, const std::vector<int> &core_list) {
+  if (use_thread_share_dynmem()) return;  // 桶在 launch 时按线程获取，无需预分配
   auto net_ctx = m_net_ctx_v[net_idx];
   auto &stage = net_ctx->stage_v[stage_idx];
   auto final_core_list =
       refine_core_list(stage, core_list, m_handles[net_ctx->device_id]);
   uint32_t core_mask = get_dyn_core_mask(stage_idx, final_core_list);
-  malloc_net_memory(net_ctx, stage, final_core_list);
+  if (m_flags & BM_RUNTIME_SHARE_DYNMEM) {
+    core_mask = 1;
+  }
+  malloc_net_memory(net_ctx, stage, core_mask);
   update_net_context(net_ctx, stage, core_mask);
 }
 
 void Bmruntime::pre_alloc_neuron(int net_idx) {
+  if (use_thread_share_dynmem()) return;
   auto net_ctx = m_net_ctx_v[net_idx];
   for (auto &stage : net_ctx->stage_v) {
     uint32_t core_mask = 0;
     for (int i = 0; i < stage->core_num; ++i) {
       core_mask |= (1 << i);
     }
-    if (backend_->core_num() != stage->core_num) {
-      core_mask = -1;
-    }
-    malloc_net_memory(net_ctx, stage, {});
+    malloc_net_memory(net_ctx, stage, core_mask);
     update_net_context(net_ctx, stage, core_mask);
   }
 }
@@ -1495,33 +1702,64 @@ bool Bmruntime::launch_multi_cores(int net_idx,
                           (stage->subnet_num == 1 && stage->subnet_v[0]->subnet_mode == SUBNET_MODE_CPU);
 
   uint64_t core_mask = get_dyn_core_mask(stage_idx, final_core_list);
-  // TODO: refactor
-  // Stages are shared between threads and cores, but each core has its own separate neuron memory for the same stage
+  // Stages are shared between threads and cores, but each core has its own
+  // separate neuron memory for the same stage. Lock per core_mask instead of a
+  // single lock for the whole net: different cores (e.g. 0x1 vs 0x2) take
+  // different mutexes and run in parallel, while two threads on the same core
+  // take the same mutex and serialize (they share the same per-core neuron
+  // buffer). Access to the mutex map is guarded by neuron_mutex_map_guard.
   std::unique_ptr<std::lock_guard<std::mutex>> lock;
-  if (backend_->core_num() != stage->core_num) {
-    lock = std::make_unique<std::lock_guard<std::mutex>>(net_ctx->neuron_mutex);
+  // fixA-tc2(MLIR-976): the condition below only fires on multi-core chips when
+  // a model uses a subset of cores. On single-core BM1684X core_num()==
+  // stage->core_num==1, so no lock was taken; two threads sharing one p_bmrt
+  // then launch concurrently and clobber the per-core neuron/cmd buffer that
+  // ComputeMemory shares by (net_name, core_mask) -> coeff corruption (tc2
+  // crashed at loop ~87). Serialize per-core launches for BM1684X too. The TPU
+  // is single-core so no real parallelism is lost. Chip-filtered by name so
+  // multi-core (BM1688/BM1690...) scheduling is left completely untouched.
+  bool need_single_core_lock = (backend_->name() == "BM1684X");
+  // 线程共享池下，不同 launch 线程各有独立 neuron 桶，同 core_mask 的两个
+  // 线程不再共享 neuron，因此不需要再按 core_mask 串行化 host 侧 launch。
+  if (!use_thread_share_dynmem() &&
+      (backend_->core_num() != stage->core_num || need_single_core_lock)) {
+    std::mutex *core_lock = nullptr;
+    {
+      std::lock_guard<std::mutex> g(net_ctx->neuron_mutex_map_guard);
+      core_lock = &net_ctx->neuron_mutex_by_core[(uint32_t)core_mask];
+    }
+    lock = std::make_unique<std::lock_guard<std::mutex>>(*core_lock);
   }
-  // core_mask = using_thread ? thread_idx : core_mask;
-  update_net_context(net_ctx, stage, core_mask);
+
+  // Run this launch on a private copy of the stage so that update_net_context's
+  // per-core writes (neuron_mem[0]/ctx_offset/subnet_tensor_v/input_v/output_v)
+  // never race a concurrent launch on another core. Heavy read-only members
+  // (subnet_v pointers, net_profile/net_stat) are cheap to copy relative to the
+  // execution time. The compute-memory pool is keyed by (net_name, core_mask)
+  // and internally locked, so the real per-core buffer is still resolved
+  // correctly inside update_net_context.
+  net_stage_t local_stage = *stage;
+  net_stage_t *exec_stage = &local_stage;
+
+  update_net_context(net_ctx, exec_stage, core_mask);
 
   // init output tensors
-  init_output_tensors(net_ctx, stage, output_tensors, user_mem, user_stmode);
+  init_output_tensors(net_ctx, exec_stage, output_tensors, user_mem, user_stmode);
 
   bool ret = true;
-  m_profile->init(net_ctx->net_name, stage->net_profile, stage->net_stat, final_core_list);
+  m_profile->init(net_ctx->net_name, exec_stage->net_profile, exec_stage->net_stat, final_core_list);
 
   if (use_multi_subnet) {
-        ret = launch_multi_subnet(net_ctx, stage, input_tensors, input_num, output_tensors,
+        ret = launch_multi_subnet(net_ctx, exec_stage, input_tensors, input_num, output_tensors,
                                      output_num, final_core_list, core_mask);
   } else {
       m_profile->begin_subnet(net_ctx, 0, 0, SUBNET_MODE_TPU);
       m_profile->set_extra_data(net_ctx->is_dynamic);
       if(net_ctx->is_dynamic) {
           // launch_ir calls bm_thread_sync internally
-          ret = launch_ir(net_ctx, stage, input_tensors, input_num, output_tensors, output_num, final_core_list, core_mask);
+          ret = launch_ir(net_ctx, exec_stage, input_tensors, input_num, output_tensors, output_num, final_core_list, core_mask);
       } else {
           // launch_static does not call bm_thread_sync internally
-          ret = launch_static(net_ctx, stage, input_tensors, input_num, output_tensors, output_num, final_core_list, core_mask);
+          ret = launch_static(net_ctx, exec_stage, input_tensors, input_num, output_tensors, output_num, final_core_list, core_mask);
           // so sync at some cases
           if(m_profile->is_enabled() || save_io){
             sync_cores(m_handles[devid], final_core_list);
@@ -1548,6 +1786,13 @@ bool Bmruntime::launch_multi_cores(int net_idx,
       free_device_mem(devid, output_tensors[idx].device_mem);
     }
   }
+#if 0  // debug trace: total lock-hold duration (~ launch_multi_cores body time)
+  BMRT_LOG(INFO,
+    "[dbg][lock-rel] tid=%ld core_mask=0x%x",
+    (long)syscall(SYS_gettid), (unsigned)core_mask);
+#endif
+  // 本线程这次 launch 可能仍在使用它的 neuron 桶；下次 acquire 时先排空。
+  mark_thread_neuron_dirty();
   return ret;
 }
 static mem_cascade_t *
@@ -1583,6 +1828,16 @@ Bmruntime::cascade_prepare_input(const std::string &name,
   if (!from) {
     from = get_tensor(dst, name);
     if (!from) {
+      // No net loaded in this process produces this hidden tensor: it is
+      // produced on another device which is filtered out of this process, and
+      // the data is transfered into the tensor memory of this device by cdma,
+      // so use the local buffer directly.
+      if (m_cascade_filter_dev_id >= 0) {
+        auto local = get_tensor(src, name, devid);
+        if (local) {
+          return &local->tensor;
+        }
+      }
       return nullptr;
     }
   }
@@ -2592,13 +2847,85 @@ int Bmruntime::get_dynamic_stage_idx(const net_ctx_t* net_ctx, const bm_tensor_t
   return stage_idx;
 }
 
+// 按当前 neuron 块基址重算 basic 网络（io_size==0）的对外 io 地址，而不是沿用
+// load 期记录的基址。后续加载的更大模型可能复用并 Resize() 该块（整块搬迁），
+// 而这条路径不会更新 bm_net_info_t 快照，因此在取 net_info 时重新计算。
+// 公式与 update_net_context 中的 update_iomem 一致，区别只在于基址取自
+// ComputeMemory::PeekAddr 的当前值而非 stage 里保存的 neuron_mem。
+// 保持为文件内静态函数，避免新增成员声明、也就不需要改 bmruntime.h。
+//
+// 该逻辑最初只为 BM1688 + SHARE_MEM 引入（MLIR-982），但形成机制与芯片无关：
+// 所有芯片的 neuron 都通过 ComputeMemory 分配，任何在 net 之间共享的块都可能
+// 被后续模型加载搬迁；因此只要块被共享（SHARE_MEM / SHARE_DYNMEM，或未设标志
+// 时被 ComputeMemory::Create 选中的 Reuse() 块），所有芯片都会遇到同样的
+// bm_net_info_t 快照过期问题。查块 key 的 core_mask 规则与 load 期分配保持一致：
+//   - SHARE_DYNMEM 把 key 折叠为 core_mask = 1（所有 net 共用一块）；
+//   - 否则 malloc_net_memory() 使用 mask 的低 stage->core_num 位。
+static void refresh_basic_io_snapshot(net_ctx_t *nc, ComputeMemory *cm,
+                                      uint64_t ctx_this, const addr_t &trait,
+                                      uint32_t flags) {
+  std::string key = nc->net_name + "_" + std::to_string(ctx_this);
+  // 只有确认所有 stage 都由同一块支撑时才刷新。非 SHARE_DYNMEM 下，多 stage
+  // 的 net 可能每个 stage 各有一块；每 net 的 map 表项只记录最后一次分配的块，
+  // 单个 PeekAddr 得到的基址无法解析所有 stage，不能套用到全部 stage 上。
+  uint64_t first_addr = 0;
+  bool have_first = false;
+  for (auto *st : nc->stage_v) {
+    if (st->neuron_mem.empty()) return; // load 期未分配（PRE_ALLOC/线程池）
+    uint64_t a = bm_mem_get_device_addr_u64(st->neuron_mem[0]);
+    if (!have_first) {
+      first_addr = a;
+      have_first = true;
+    } else if (a != first_addr) {
+      return;
+    }
+  }
+  auto &ni = nc->net_info;
+  for (int i = 0; i < ni.stage_num && i < (int)nc->stage_v.size(); i++) {
+    auto st = nc->stage_v[i];
+    if (st->io_size != 0) continue; // 仅处理 basic；io_alone 的 io 在独立块中
+    uint32_t stage_mask = 1;
+    uint32_t core_n = st->core_num ? st->core_num : 1;
+    if (core_n < 32) stage_mask = (1u << core_n) - 1u;
+    else stage_mask = 0xffffffffu;
+    uint32_t core_mask =
+        (flags & BM_RUNTIME_SHARE_DYNMEM) ? 1u : stage_mask;
+    uint64_t cur_base = cm->PeekAddr(key, core_mask);
+    if (cur_base == 0 && core_mask != stage_mask) {
+      // 标志可能是在该 net load 之后才设置的（load 时用的是按 stage core 数
+      // 推导出的 mask），这里回退到 load 期的 key。
+      cur_base = cm->PeekAddr(key, stage_mask);
+    }
+    if (cur_base == 0) continue; // 查不到块（非共享路径等）则保持原值
+    uint64_t ctx_start = st->ctx_start & trait.offset.mask;
+    auto resolve = [&](const tensor_attr_t &t) -> bm_device_mem_t {
+      uint64_t a = t.cmd_addr; // 编译期的相对地址
+      uint32_t tag = (a >> trait.tag.start) & trait.tag.mask;
+      if (tag <= kTagActivation) { // coeff/activation 段（basic io 为 tag2）
+        int idx = get_mem_index(st->ctx_borders, st->ctx_start, a);
+        uint64_t off = cur_base - ctx_start - (idx > 0 ? st->ctx_borders[idx - 1] : 0);
+        a = (a + off) & trait.offset.mask;
+      }
+      return bm_mem_from_device(a, t.dev_mem.size);
+    };
+    for (int j = 0; j < ni.input_num && j < (int)st->input_v.size(); j++)
+      ni.stages[i].input_mems[j] = resolve(st->input_v[j]);
+    for (int j = 0; j < ni.output_num && j < (int)st->output_v.size(); j++)
+      ni.stages[i].output_mems[j] = resolve(st->output_v[j]);
+  }
+}
+
 const bm_net_info_t* Bmruntime::get_net_info(int net_idx)
 {
   int size = m_net_ctx_v.size();
   if (net_idx < 0 || net_idx >= size) {
     return NULL;
   }
-  return &m_net_ctx_v[net_idx]->net_info;
+  auto nc = m_net_ctx_v[net_idx];
+  refresh_basic_io_snapshot(
+      nc, MemoryManager::Instance(m_handles[nc->device_id])->computeMemory().get(),
+      (uint64_t)this, backend_->addr_layout(), m_flags);
+  return &nc->net_info;
 }
 
 const bm_net_info_t*  Bmruntime::get_net_info(const string& net_name)
@@ -2610,6 +2937,9 @@ const bm_net_info_t*  Bmruntime::get_net_info(const string& net_name)
   }
   for (auto v:m_net_ctx_v) {
     if (v->net_name == net_name) {
+      refresh_basic_io_snapshot(
+          v, MemoryManager::Instance(m_handles[v->device_id])->computeMemory().get(),
+          (uint64_t)this, backend_->addr_layout(), m_flags);
       return &v->net_info;
     }
   }

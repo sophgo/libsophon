@@ -22,6 +22,24 @@ message(STATUS "SOC_KERNEL_PATH............. " ${SOC_LINUX_DIR})
 string(TIMESTAMP COMPILE_TIME %Y%m%d-%H%M%S)
 set(BUILD_DATE ${COMPILE_TIME})
 
+# Current libsophon branch name, handed to tpu-runtime (as LIBSOPHON_BRANCH_NAME)
+# so it can decide version-compatibility policy internally (e.g. compile out
+# bm_tpu_kernel_task_wait_done() on the Hikvision branches, where the customer
+# device may ship an older libbmlib without the symbol).
+#
+# This is a BRANCH-SPECIFIC literal: each Hikvision branch sets its own name
+# here (detached HEAD / CI is fine because the value comes from the checked-out
+# file, not from git). Deliberately NOT overridable via env — the branch name
+# must be explicit and tamper-free:
+#   ubuntu22.04                -> "ubuntu22.04"
+#   a2_release_hk_v18_1027     -> "a2_release_hk_v18_1027"     (this branch)
+#   master / others            -> "master" or leave "unknown"
+# tpu-runtime reads LIBSOPHON_BRANCH_NAME from the parent scope; if it is absent
+# (standalone ONLY_TEST=1 build that bypasses this file) tpu-runtime falls back
+# to deriving the branch from git.
+set(LIBSOPHON_BRANCH_NAME "a2_release_hk_v18_1027")
+message(STATUS "LIBSOPHON_BRANCH_NAME ......... ${LIBSOPHON_BRANCH_NAME}")
+
 execute_process(
     COMMAND git rev-parse --short HEAD
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}

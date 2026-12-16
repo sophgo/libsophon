@@ -277,7 +277,7 @@ bm_status_t Launcher_BM1688::static_subnet(bm_handle_t handle,
     for (size_t core_idx = 0; core_idx < core_num; core_idx++) {
       auto api_mem = api_mems[core_idx];
 #pragma pack(1)
-      typedef struct {
+      typedef struct long_cmd_param {
         u32 input_num = 0;
         u64 cmd_addr;
         u64 cmd_size;
@@ -475,7 +475,7 @@ bm_status_t Launcher_BM1688::dynamic_subnet(
 
         for (size_t i = 0; i < ctx_num; ++i) {
           BMRT_LOG(DEBUG, "ctx[%d]: border=0x%llx, offset=0x%llx", i,
-                   net_info.ctx_mem_borders, net_info.ctx_mem_offsets[i]);
+                   net_info.ctx_mem_borders[i], net_info.ctx_mem_offsets[i]);
         }
         BMRT_LOG(DEBUG, "core_index=%d, core_num=%d, base_msg_id=%d", core_idx,
                  net_info.core_ids.size(), group_msg_id);
@@ -552,7 +552,7 @@ bm_status_t Launcher_BM1688::_bmdnn_get_profile_data_(
 }
 
 #pragma pack(1)
-typedef struct {
+typedef struct bm_api_engine_profile_param {
   int engine;
   unsigned long long addr;
   unsigned long long size;

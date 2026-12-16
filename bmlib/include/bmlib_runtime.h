@@ -473,6 +473,48 @@ bm_status_t tpu_kernel_sync(bm_handle_t handle);
  *          Other code  Fails.
  */
 bm_status_t tpu_kernel_sync_from_core(bm_handle_t handle, int core_id);
+
+/**
+ * @name    bm_tpu_kernel_task_begin
+ * @brief   Mark the start of a latency-sensitive tpu kernel task on this
+ *          device. While any task is marked, bmodel inference launched with
+ *          BM_RUNTIME_YIELD_TO_KERNEL_TASK waits for these tasks to finish
+ *          before sending each subnet api, so the kernel task api is always
+ *          queued ahead of the remaining subnets.
+ * @ingroup bmlib_runtime
+ *
+ * @param [in]  handle          The device handle
+ * @retval  BM_SUCCESS  Succeeds.
+ *          Other code  Fails.
+ */
+DECL_EXPORT bm_status_t bm_tpu_kernel_task_begin(bm_handle_t handle);
+
+/**
+ * @name    bm_tpu_kernel_task_end
+ * @brief   Mark the end of a tpu kernel task started with
+ *          bm_tpu_kernel_task_begin. Wakes up runtime threads waiting in
+ *          bm_tpu_kernel_task_wait_done.
+ * @ingroup bmlib_runtime
+ *
+ * @param [in]  handle          The device handle
+ * @retval  BM_SUCCESS  Succeeds.
+ *          Other code  Fails.
+ */
+DECL_EXPORT bm_status_t bm_tpu_kernel_task_end(bm_handle_t handle);
+
+/**
+ * @name    bm_tpu_kernel_task_wait_done
+ * @brief   Block until no tpu kernel task is pending (every begin has its
+ *          matching end). Called by bmruntime between subnets when
+ *          BM_RUNTIME_YIELD_TO_KERNEL_TASK is set.
+ * @ingroup bmlib_runtime
+ *
+ * @param [in]  handle          The device handle
+ * @retval  BM_SUCCESS  Succeeds.
+ *          Other code  Fails.
+ */
+DECL_EXPORT bm_status_t bm_tpu_kernel_task_wait_done(bm_handle_t handle);
+
 void show_md5(unsigned char md5[]);
 
 DECL_EXPORT void bmlib_log(const char *tag, int level, const char *fmt, ...);

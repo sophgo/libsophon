@@ -125,6 +125,11 @@ typedef struct bm_context {
 #endif
     bmlib_profile_t *profile;
     int enable_mem_guard;
+#ifdef __linux__
+    pthread_mutex_t tpu_kernel_task_mtx;
+    pthread_cond_t tpu_kernel_task_cv;
+    int tpu_kernel_task_pending;
+#endif
 	struct rb_root root;
 	pthread_mutex_t mem_mutex;
 } bm_context_t, *bm_handle_t;

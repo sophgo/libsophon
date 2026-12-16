@@ -64,6 +64,11 @@ string(REGEX MATCH "[0-9]+" sover "${CMAKE_PROJECT_VERSION}")
 
 set_target_properties(${TARGET_NAME} PROPERTIES SOVERSION ${sover})
 
+# security hardening flags required by company security build check
+target_compile_options(${TARGET_NAME} PRIVATE -fstack-protector-strong)
+set_target_properties(${TARGET_NAME} PROPERTIES
+    LINK_FLAGS "-Wl,-z,relro,-z,now -Wl,-z,noexecstack -s")
+
 if("${PLATFORM}" STREQUAL "cmodel")
     message(STATUS "USING_CMODEL")
     target_compile_definitions(${TARGET_NAME} PUBLIC -DUSING_CMODEL=1)

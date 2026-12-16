@@ -40,6 +40,14 @@ typedef enum {
     BLOCK_FIRMWARE_LOG = 7,
     BLOCK_CMD          = 8,
     BLOCK_BMLIB        = 9,
+    BLOCK_CDMLIB_EXTRA = 10,
+    BLOCK_MONITOR_SDMA = 11,
+    BLOCK_MONITOR_CDMA = 12,
+    BLOCK_DES_BDC = 13,
+    BLOCK_DES_GDMA = 14,
+    BLOCK_DES_SDMA = 15,
+    BLOCK_DES_CDMA = 16,
+    BLOCK_DES_KV = 17,
 } profile_block_type_t;
 
 typedef enum {
@@ -86,11 +94,11 @@ typedef struct {
 
 u64 get_usec();
 
-typedef struct {
+typedef struct buffer_pair{
     size_t size = 0;
     u8* ptr = nullptr;
     bm_device_mem_t mem;
-} buffer_pair;
+} buffer_pair_t;
 
 typedef pair < u64, u64> mem_pair_t;
 
@@ -126,9 +134,21 @@ public:
     void record_cmd_data(int core, ENGINE_ID engine, const void* cmd_ptr, u32 cmd_len, u64 store_addr);
 
     void set_core_list(const vector<int>& core_list);
+    void merge_core_list(const vector<int>& core_list);
     const vector<int>& get_core_list() {
         return this->core_list;
     }
+
+    // Accessors used by the AKSV-style device profile (cv84x6) to emit the
+    // instruction-descriptor (BLOCK_DES_*) blocks. record_subnet_cmd_info keeps
+    // the command base addresses indexed by physical core id; record_cmd_data
+    // caches the command binary keyed by (device addr, engine).
+    const profile_cmd_info_t* get_cmd_info(int core_id) {
+        std::lock_guard<std::mutex> guard(mem_mutex);
+        if (core_id < 0 || core_id >= (int)cmd_infos.size()) return nullptr;
+        return cmd_infos[core_id];
+    }
+    const std::vector<char>* get_cmd_data(u64 addr, int engine);
 
 private:
     profile_subnet_summary_t summary;
@@ -142,8 +162,8 @@ private:
 
   public:
     bool need_profile(int iteration, int subnet_id, int subnet_mode);
-    void alloc_buffer(buffer_pair* bp, size_t size, const std::string &desc);
-    void free_buffer(buffer_pair* bp);
+    void alloc_buffer(buffer_pair_t* bp, size_t size, const std::string &desc);
+    void free_buffer(buffer_pair_t* bp);
 
     void create_file();
     void write_block(u32 type, size_t len, const void *data);
@@ -158,8 +178,15 @@ private:
 private:
     Bmruntime* p_bmrt = nullptr;
     std::vector<profile_cmd_info_t*> cmd_infos;
+    std::map<std::string, std::vector<char>> cmd_data_map; // key: addr,engine -> cmd binary
     int devid = -1;
     bool enabled = false;
+
+    // guarded by mutex: concurrent launches collapse into one capture window
+    int active_nets = 0;
+    int active_subnets = 0;
+    // guards mem_info/cmd_data_map/cmd_infos; lock order: mutex -> mem_mutex
+    std::mutex mem_mutex;
 
     set<int> enabled_subnet_ids;
     set<int> enabled_iterations;

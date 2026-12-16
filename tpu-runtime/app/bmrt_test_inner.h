@@ -49,6 +49,7 @@ using std::vector;
 #define OUTPUT_REF_DATA "output_ref_data.dat"
 
 extern vector<vector<int>> core_lists;
+extern bool default_core_list;
 extern vector<string> CONTEXT_DIR_V;
 extern bool b_bmodel_dir;
 extern string TEST_CASE;
